@@ -1,5 +1,6 @@
 import { App, normalizePath, requestUrl } from "obsidian";
 import { mergeBookNote } from "./noteMerge";
+import { chooseBookNotePath } from "./bookPaths";
 
 export const WEREAD_GATEWAY = "https://i.weread.qq.com/api/agent/gateway";
 const SKILL_VERSION = "1.0.3";
@@ -25,6 +26,8 @@ export interface WereadSyncReport {
   merged?: number;
   /** 与本地修改冲突、两边都保留的段落数 */
   conflicts?: number;
+  /** 保留未删的旧 Weread 插件模板笔记数量 */
+  keptLegacy?: number;
 }
 
 export type WereadBackupMode = "off" | "sync" | "daily" | "changed";
@@ -98,7 +101,9 @@ interface WereadChapter {
 }
 
 interface WereadReview {
+  reviewId?: string;
   review?: {
+    reviewId?: string;
     abstract?: string;
     content?: string;
     chapterUid?: number;
@@ -552,6 +557,48 @@ export async function syncWeread(
     }
   };
 
+  /**
+   * 拉全一本书的「想法 / 点评」：先大页取一次，若接口标了 hasMore 就沿
+   * synckey 游标继续翻页，按 reviewId 去重，避免长书评书被截断。
+   */
+  const fetchAllMineReviews = async (bookId: string): Promise<WereadReview[]> => {
+    const all: WereadReview[] = [];
+    const seen = new Set<string>();
+    let synckey = 0;
+    let pageSize = 1000;
+    for (let page = 0; page < 40; page += 1) {
+      const result = (await callApi("/review/list/mine", {
+        bookid: bookId,
+        synckey,
+        count: pageSize,
+      })) as {
+        reviews?: WereadReview[];
+        hasMore?: number;
+        synckey?: number;
+        totalCount?: number;
+      };
+      const list = result.reviews ?? [];
+      for (const item of list) {
+        const review = item.review;
+        const key =
+          item.reviewId ||
+          review?.reviewId ||
+          `${review?.chapterUid ?? ""}:${review?.range ?? ""}:${review?.createTime ?? ""}:${(review?.content ?? review?.abstract ?? "").slice(0, 40)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        all.push(item);
+      }
+      const totalCount = Number(result.totalCount ?? 0);
+      const nextSynckey = Number(result.synckey ?? 0);
+      if (result.hasMore !== 1) break;
+      if (!nextSynckey || nextSynckey === synckey) break;
+      synckey = nextSynckey;
+      pageSize = 200;
+      if (all.length >= totalCount && totalCount > 0) break;
+    }
+    return all;
+  };
+
   const cachePath = options.cachePath ?? "";
   const cache = await readCache(app, cachePath);
   const cacheById = new Map(
@@ -743,7 +790,7 @@ export async function syncWeread(
   // 用 bookId 匹配已有笔记，避免因为书名变化产生重复文件
   const existingByBookId = new Map<
     string,
-    Array<{ path: string; generated: boolean; readingTime: string }>
+    Array<{ path: string; generated: boolean; readingTime: string; lastRead: string }>
   >();
   for (const file of app.vault.getMarkdownFiles()) {
     if (!file.path.startsWith(`${folder}/`)) continue;
@@ -755,13 +802,22 @@ export async function syncWeread(
       /^source:\s*"?weread"?/m.test(frontmatter) ||
       /^doc_type:\s*"?weread-/m.test(frontmatter);
     const readingTime = /^readingTime:\s*"?([^"\n]+)"?/m.exec(frontmatter)?.[1]?.trim() ?? "";
+    const lastRead = /^lastRead:\s*"?([^"\n]+)"?/m.exec(frontmatter)?.[1]?.trim() ?? "";
     const list = existingByBookId.get(bookId) ?? [];
-    list.push({ path: file.path, generated, readingTime });
+    list.push({ path: file.path, generated, readingTime, lastRead });
     existingByBookId.set(bookId, list);
   }
+  // 已有路径归属：同名书不能写到别人的文件里
+  const generatedPathByBookId = new Map<string, string>();
+  const ownerByPath = new Map<string, string>();
+  for (const [bookId, list] of existingByBookId) {
+    const generated = list.find((item) => item.generated);
+    if (generated) generatedPathByBookId.set(bookId, generated.path);
+    for (const item of list) ownerByPath.set(item.path, bookId);
+  }
 
-  const writtenPaths = new Set<string>();
-  const generatedBookIds = new Set<string>();
+  /** 本次成功处理的 bookId → 文件路径 */
+  const syncedPathByBookId = new Map<string, string>();
   const nextCacheEntries: WereadCacheEntry[] = [];
   let index = 0;
   for (const entry of books) {
@@ -788,15 +844,11 @@ export async function syncWeread(
           chapters?: WereadChapter[];
         };
 
-        const reviewsResult = (await callApi("/review/list/mine", {
-          bookid: entry.bookId,
-          synckey: 0,
-          count: 200,
-        })) as { reviews?: WereadReview[] };
+        const reviewsResult = await fetchAllMineReviews(entry.bookId);
 
         chapters = marksResult.chapters ?? [];
         bookmarks = marksResult.updated ?? [];
-        reviews = reviewsResult.reviews ?? [];
+        reviews = reviewsResult;
       }
 
       const reviewItems = reviews
@@ -854,28 +906,54 @@ export async function syncWeread(
         });
       }
 
-      let readingTime =
-        existingByBookId.get(entry.bookId)?.find((item) => item.readingTime)?.readingTime ?? "";
-      if (!readingTime) {
+      // 阅读时长：没有旧值，或最近阅读时间变了（说明这本书又有新阅读）时才查接口，
+      // 避免每次同步对整架书逐一调用 getprogress 触发限流；接口没返回时保留旧值。
+      const existingMetaList = existingByBookId.get(entry.bookId) ?? [];
+      const existingMeta =
+        existingMetaList.find(
+          (item) => item.path === generatedPathByBookId.get(entry.bookId)
+        ) ?? existingMetaList[0];
+      const previousReadingTime =
+        existingMetaList.find((item) => item.readingTime)?.readingTime ?? "";
+      const lastReadValue = Number(entry.sort ?? 0)
+        ? formatMinuteTime(Number(entry.sort ?? 0))
+        : "";
+      const hasReadingSignal =
+        Boolean(lastReadValue) ||
+        Number(entry.readingProgress ?? 0) > 0 ||
+        (entry.noteCount ?? 0) > 0 ||
+        (entry.reviewCount ?? 0) > 0;
+      let readingTime = previousReadingTime;
+      if (
+        hasReadingSignal &&
+        (!previousReadingTime || (existingMeta?.lastRead ?? "") !== lastReadValue)
+      ) {
         try {
           const progress = (await callApi("/book/getprogress", {
             bookId: entry.bookId,
           })) as { book?: { readingTime?: number } };
-          readingTime = formatReadingTime(Number(progress.book?.readingTime ?? 0));
+          const latest = formatReadingTime(Number(progress.book?.readingTime ?? 0));
+          if (latest) readingTime = latest;
         } catch {
-          readingTime = "";
+          readingTime = previousReadingTime;
         }
       }
 
       const markdown = renderBook(entry.bookId, entry, chapters, items, readingTime);
-      const filePath = `${folder}/${sanitizeFileName(shortTitle(title))}.md`;
+      const filePath = chooseBookNotePath({
+        folder,
+        baseName: sanitizeFileName(shortTitle(title)),
+        bookId: entry.bookId,
+        existingPath: generatedPathByBookId.get(entry.bookId),
+        ownerByPath,
+        exists: (path) => Boolean(app.vault.getAbstractFileByPath(path)),
+      });
+      ownerByPath.set(filePath, entry.bookId);
       nextCacheEntries.push({
         bookId: entry.bookId,
         file: filePath.slice(folder.length + 1),
         markdown,
       });
-      writtenPaths.add(filePath);
-      generatedBookIds.add(entry.bookId);
       const existing = app.vault.getAbstractFileByPath(filePath);
 
       if (existing) {
@@ -893,6 +971,7 @@ export async function syncWeread(
           const merged = mergeBookNote({ base: baseMarkdown, local: old, remote: markdown });
           if (!merged.changed) {
             report.unchanged += 1;
+            syncedPathByBookId.set(entry.bookId, filePath);
             options.onBook?.(report.written + report.unchanged + (report.restored ?? 0));
             continue;
           }
@@ -923,6 +1002,7 @@ export async function syncWeread(
         await app.vault.create(filePath, markdown);
       }
 
+      syncedPathByBookId.set(entry.bookId, filePath);
       report.written += 1;
       options.onBook?.(report.written + report.unchanged + (report.restored ?? 0));
     } catch (error) {
@@ -950,19 +1030,32 @@ export async function syncWeread(
 
   // 只有书架完整时才做清理，避免一次请求失败误删笔记
   if (shelfOk) {
-  // 删除之前由本插件生成、但现在已不再使用的重复笔记
-  for (const candidates of existingByBookId.values()) {
-    for (const candidate of candidates) {
-      if (!candidate.generated) continue;
-      if (writtenPaths.has(candidate.path)) continue;
-      const file = app.vault.getAbstractFileByPath(candidate.path);
-      if (file) {
+    // 只清理「同一本书本次已成功同步到的路径之外」的旧副本；
+    // 旧副本内容必须和上次生成的完全一致（用户改过就保留）。
+    for (const [bookId, candidates] of existingByBookId) {
+      const targetPath = syncedPathByBookId.get(bookId);
+      if (!targetPath) continue; // 本次没成功同步这本书，不动任何文件
+      const cachedMarkdown = cacheById.get(bookId)?.markdown;
+      if (!cachedMarkdown) continue;
+      for (const candidate of candidates) {
+        if (!candidate.generated) continue;
+        if (candidate.path === targetPath) continue;
+        const file = app.vault.getAbstractFileByPath(candidate.path);
+        if (!file) continue;
+        let text = "";
+        try {
+          text = await app.vault.read(file as never);
+        } catch {
+          continue;
+        }
+        // 用户改过这份副本 → 保留
+        if (text !== cachedMarkdown) {
+          log(`kept modified old copy: ${candidate.path}`);
+          continue;
+        }
         if (backupMode === "changed") {
           try {
-            await backupFile(
-              candidate.path.slice(folder.length + 1),
-              await app.vault.read(file as never)
-            );
+            await backupFile(candidate.path.slice(folder.length + 1), text);
           } catch {
             /* 备份失败不阻塞 */
           }
@@ -974,38 +1067,28 @@ export async function syncWeread(
         }
       }
     }
-  }
 
-  // 删除旧的微信读书插件模板笔记（仅当同一本书已有新笔记）
-  for (const file of app.vault.getMarkdownFiles()) {
-    if (!file.path.endsWith(".md")) continue;
-    let text = "";
-    try {
-      text = await app.vault.read(file);
-    } catch {
-      continue;
-    }
-    if (!/^doc_type:\s*"?weread-/m.test(text)) continue;
-    const bookId = /^bookId:\s*"?([^"\n]+)"?/m.exec(text)?.[1]?.trim();
-    if (!bookId || !generatedBookIds.has(bookId)) continue;
-    if (backupMode === "changed") {
+    // 旧的 Weread 插件模板笔记（doc_type: weread-*）不再自动删除，只记录数量
+    let legacyKept = 0;
+    for (const file of app.vault.getMarkdownFiles()) {
+      if (!file.path.endsWith(".md")) continue;
+      if (file.path.startsWith(`${folder}/`)) continue;
+      let text = "";
       try {
-        await backupFile(
-          file.path.startsWith(`${folder}/`)
-            ? file.path.slice(folder.length + 1)
-            : file.name,
-          text
-        );
+        text = await app.vault.read(file);
       } catch {
-        /* 备份失败不阻塞 */
+        continue;
       }
+      if (!/^doc_type:\s*"?weread-/m.test(text)) continue;
+      const bookId = /^bookId:\s*"?([^"\n]+)"?/m.exec(text)?.[1]?.trim();
+      if (!bookId) continue;
+      if (!syncedPathByBookId.has(bookId)) continue;
+      legacyKept += 1;
     }
-    try {
-      await app.vault.delete(file);
-    } catch {
-      /* 忽略 */
+    if (legacyKept > 0) {
+      report.keptLegacy = legacyKept;
+      log(`kept legacy weread plugin notes: ${legacyKept}`);
     }
-  }
   }
 
   // 合并快照：本次成功的覆盖旧快照，失败的保留旧内容；书架失败时不写，避免丢条目
