@@ -2,6 +2,15 @@ import { App, normalizePath, requestUrl } from "obsidian";
 import { mergeBookNote } from "./noteMerge";
 import { chooseBookNotePath } from "./bookPaths";
 import { fetchAllMineReviewPages, type ReviewPage } from "./wereadReviews";
+import { callWereadV1, type WereadCookie } from "./wereadV1";
+import {
+  bookMatchesFilters,
+  renderWereadTemplate,
+  resolveWereadFileName,
+  resolveWereadSubfolder,
+  type WereadRenderItem,
+  type WereadTemplateContext,
+} from "./wereadTemplate";
 
 export const WEREAD_GATEWAY = "https://i.weread.qq.com/api/agent/gateway";
 export const WEREAD_SKILL_VERSION = "1.0.7";
@@ -32,10 +41,16 @@ export interface WereadSyncReport {
   conflicts?: number;
   /** 保留未删的旧 Weread 插件模板笔记数量 */
   keptLegacy?: number;
+  /** 走了 V1 Cookie 兜底的接口调用次数 */
+  v1Fallbacks?: number;
+  /** 被黑/白名单过滤掉的书数 */
+  skippedByFilter?: number;
   /** 没有同步基准、只能保守合并的笔记数 */
   fallbackMerged?: number;
   /** 想法条数没拉全（接口返回总数多于实际拿到）的书数 */
   truncatedReviews?: number;
+  /** 本次新增或改动的笔记（用于每日笔记） */
+  updated?: Array<{ title: string; file: string; highlights: number }>;
 }
 
 export type WereadBackupMode = "off" | "sync" | "daily" | "changed";
@@ -59,6 +74,24 @@ export interface WereadSyncOptions {
   refreshKey?: () => Promise<string | null>;
   /** 拿到新 Key 后回调（用于保存设置） */
   onKeyRefreshed?: (key: string) => void | Promise<void>;
+  /** V2 失败时用微信读书网页 Cookie 走 V1 接口兜底 */
+  getCookies?: () => Promise<WereadCookie[]> | WereadCookie[];
+  /** 同步热门划线（最多 20 条） */
+  popularHighlights?: boolean;
+  /** 自定义 Markdown 模板；留空用内置排版 */
+  template?: string;
+  /** 主题：default 原样｜quote 划线正文用引用块 */
+  theme?: "default" | "quote";
+  /** 文件名格式，默认 {shortTitle} */
+  fileNameFormat?: string;
+  /** 子目录分组：none | author | category */
+  subfolderMode?: "none" | "author" | "category";
+  /** 书名/作者/ID 黑名单关键词（换行或逗号分隔） */
+  blacklist?: string;
+  /** 白名单关键词（非空时只同步匹配的书） */
+  whitelist?: string;
+  /** 账号名，写入 frontmatter wereadAccount */
+  accountName?: string;
 }
 
 interface WereadCacheEntry {
@@ -89,6 +122,7 @@ class BusyGatewayError extends Error {
 
 interface WereadBookEntry {
   bookId: string;
+  bookType?: number;
   noteCount?: number;
   reviewCount?: number;
   markedStatus?: number;
@@ -100,6 +134,7 @@ interface WereadBookEntry {
     cover?: string;
     categories?: Array<{ title?: string }>;
     publisher?: string;
+    type?: number;
   };
 }
 
@@ -318,12 +353,20 @@ function formatReadingTime(seconds: number): string {
   return `${minutes}分钟`;
 }
 
+interface RenderBookOptions {
+  accountName?: string;
+  theme?: "default" | "quote";
+  popular?: Array<{ text: string; count?: number }>;
+  template?: string;
+}
+
 function renderBook(
   bookId: string,
   entry: WereadBookEntry,
   chapters: WereadChapter[],
   items: RenderedItem[],
-  readingTime: string
+  readingTime: string,
+  options: RenderBookOptions = {}
 ): string {
   const title = decodeEntities(entry.book?.title?.trim() || bookId);
   const author = decodeEntities(entry.book?.author?.trim() || "");
@@ -364,6 +407,7 @@ function renderBook(
   if (author) lines.push(`author: ${yaml(author)}`);
   lines.push(`bookId: ${yaml(bookId)}`);
   lines.push(`source: "weread"`);
+  if (options.accountName) lines.push(`wereadAccount: ${yaml(options.accountName)}`);
   lines.push(`status: ${status}`);
   lines.push(`progress: ${Math.max(0, Math.min(100, Math.round(progress)))}`);
   lines.push(`highlights: ${items.length}`);
@@ -377,6 +421,9 @@ function renderBook(
   lines.push("---");
   lines.push("");
 
+  const templateItems: WereadRenderItem[] = [];
+  const quoteTheme = options.theme === "quote";
+
   for (const [chapterUid, chapterItems] of ordered) {
     chapterItems.sort((a, b) => a.rangeStart - b.rangeStart);
     const heading = chapterTitle.get(chapterUid) || chapterItems[0]?.range || "未分章";
@@ -385,21 +432,76 @@ function renderBook(
 
     for (const item of chapterItems) {
       const time = formatTime(item.time);
-      const link = time
-        ? `[${time}](<${deepLink(bookId, chapterUid, item.range)}>)`
+      const linkUrl = item.range ? deepLink(bookId, chapterUid, item.range) : "";
+      const link = time && linkUrl
+        ? `[${time}](<${linkUrl}>)`
         : "";
       if (link) lines.push(link);
-      if (item.text) lines.push(...item.text.split("\n"));
+      if (item.text) {
+        if (quoteTheme) {
+          for (const line of item.text.split("\n")) {
+            lines.push(line.trim() ? `> ${line}` : ">");
+          }
+        } else {
+          lines.push(...item.text.split("\n"));
+        }
+      }
       if (link || item.text) lines.push("");
       if (item.note) {
         lines.push("> [!absnote]");
         for (const line of item.note.split("\n")) lines.push(`> ${line}`);
         lines.push("");
       }
+      templateItems.push({
+        chapter: heading,
+        text: item.text,
+        note: item.note,
+        time,
+        link: linkUrl,
+      });
     }
   }
 
-  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
+  const popular = (options.popular ?? []).filter((item) => item.text.trim());
+  if (popular.length > 0) {
+    lines.push("## 热门划线");
+    lines.push("");
+    for (const item of popular) {
+      const count =
+        item.count && item.count > 0 ? `（${item.count} 人划线）` : "";
+      lines.push(`- ${item.text.replace(/\n+/g, " ").trim()}${count}`);
+    }
+    lines.push("");
+  }
+
+  const body = lines.join("\n").replace(/\n{3,}/g, "\n\n").trim() + "\n";
+
+  if (options.template && options.template.trim()) {
+    const ctx: WereadTemplateContext = {
+      bookId,
+      title,
+      author,
+      cover,
+      status,
+      progress: Math.max(0, Math.min(100, Math.round(progress))),
+      readingTime,
+      lastRead: lastRead ? formatMinuteTime(lastRead) : "",
+      tags: [...tags],
+      highlights: items.length,
+      items: templateItems,
+      popular: popular.map((item) => ({
+        chapter: "",
+        text: item.text,
+        note: item.count ? `${item.count} 人划线` : "",
+        time: "",
+        link: "",
+      })),
+    };
+    const rendered = renderWereadTemplate(options.template, ctx).replace(/\n+$/, "");
+    return rendered ? `${rendered}\n` : "";
+  }
+
+  return body;
 }
 
 async function ensureFolder(app: App, folder: string): Promise<void> {
@@ -551,16 +653,57 @@ export async function syncWeread(
     },
   };
 
-  // API Key 失效时自动换新 Key 并重试；最多换 2 次，避免死循环
+  // API Key 失效时自动换新 Key 并重试；最多换 2 次，避免死循环。
+  // V2 失败时若本机有微信读书网页 Cookie，则走 V1 接口兜底。
   let activeKey = apiKey;
   let refreshAttempts = 0;
+  const loadV1Cookies = async (): Promise<WereadCookie[]> => {
+    if (!options.getCookies) return [];
+    try {
+      const list = await options.getCookies();
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  };
   const callApi = async (
     apiName: string,
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    forceV1 = false
   ): Promise<Record<string, unknown>> => {
+    if (forceV1) {
+      const cookies = await loadV1Cookies();
+      if (cookies.length > 0) {
+        try {
+          const v1 = await callWereadV1(
+            cookies,
+            apiName,
+            params,
+            async (req) => {
+              const response = await requestUrl({
+                url: req.url,
+                method: req.method,
+                headers: req.headers,
+                body: req.body,
+                throw: req.throw ?? false,
+              });
+              return { status: response.status, json: response.json as unknown };
+            }
+          );
+          if (v1) {
+            report.v1Fallbacks = (report.v1Fallbacks ?? 0) + 1;
+            log(`v1 forced: ${apiName}`);
+            return v1;
+          }
+        } catch {
+          /* V1 失败后仍尝试 V2 */
+        }
+      }
+    }
     try {
       return await callGateway(activeKey, apiName, params, gatewayOptions);
     } catch (error) {
+      let finalError = error;
       if (
         error instanceof AuthGatewayError &&
         options.refreshKey &&
@@ -577,10 +720,42 @@ export async function syncWeread(
           activeKey = fresh;
           await options.onKeyRefreshed?.(fresh);
           log(`api key refreshed (attempt ${refreshAttempts})`);
-          return await callGateway(activeKey, apiName, params, gatewayOptions);
+          try {
+            return await callGateway(activeKey, apiName, params, gatewayOptions);
+          } catch (retryError) {
+            finalError = retryError;
+          }
         }
       }
-      throw error;
+
+      const cookies = await loadV1Cookies();
+      if (cookies.length > 0) {
+        try {
+          const v1 = await callWereadV1(
+            cookies,
+            apiName,
+            params,
+            async (req) => {
+              const response = await requestUrl({
+                url: req.url,
+                method: req.method,
+                headers: req.headers,
+                body: req.body,
+                throw: req.throw ?? false,
+              });
+              return { status: response.status, json: response.json as unknown };
+            }
+          );
+          if (v1) {
+            report.v1Fallbacks = (report.v1Fallbacks ?? 0) + 1;
+            log(`v1 fallback: ${apiName}`);
+            return v1;
+          }
+        } catch {
+          /* V1 也不可用则保留 V2 错误 */
+        }
+      }
+      throw finalError;
     }
   };
 
@@ -739,7 +914,7 @@ export async function syncWeread(
 
   log(`shelf books: ${shelfBooks.length}, notebooks: ${entries.length}`);
 
-  const books: WereadBookEntry[] =
+  let books: WereadBookEntry[] =
     shelfBooks.length > 0
       ? shelfBooks.map((shelfBook) => {
           const notebook = notebookById.get(shelfBook.bookId);
@@ -765,6 +940,23 @@ export async function syncWeread(
       : entries.filter(
           (entry) => (entry.noteCount ?? 0) > 0 || (entry.reviewCount ?? 0) > 0
         );
+
+  if (options.blacklist || options.whitelist) {
+    const before = books.length;
+    books = books.filter((entry) =>
+      bookMatchesFilters(
+        entry.book?.title?.trim() || entry.bookId,
+        entry.book?.author?.trim() || "",
+        entry.bookId,
+        options.blacklist,
+        options.whitelist
+      )
+    );
+    report.skippedByFilter = before - books.length;
+    if (report.skippedByFilter > 0) {
+      log(`filtered by blacklist/whitelist: ${report.skippedByFilter}`);
+    }
+  }
 
   report.books = books.length;
   log(`books to sync: ${books.length}`);
@@ -801,6 +993,8 @@ export async function syncWeread(
     for (const item of list) ownerByPath.set(item.path, bookId);
   }
 
+  /** 关键子目录只需确保存在一次 */
+  const ensuredFolders = new Set<string>();
   /** 本次成功处理的 bookId → 文件路径 */
   const syncedPathByBookId = new Map<string, string>();
   const nextCacheEntries: WereadCacheEntry[] = [];
@@ -810,6 +1004,25 @@ export async function syncWeread(
   for (const entry of books) {
     index += 1;
     const title = entry.book?.title?.trim() || entry.bookId;
+    const fullTitle = decodeEntities(title);
+    const author = decodeEntities(entry.book?.author?.trim() || "");
+    const category = (entry.book?.categories ?? [])
+      .map((item) => (item.title ?? "").trim())
+      .filter(Boolean)
+      .join("/");
+    const nameTokens = {
+      title: fullTitle,
+      shortTitle: shortTitle(fullTitle),
+      author,
+      bookId: entry.bookId,
+      category,
+    };
+    const subfolder = resolveWereadSubfolder(options.subfolderMode, nameTokens);
+    const noteFolder = subfolder ? normalizePath(`${folder}/${subfolder}`) : folder;
+    if (subfolder && !ensuredFolders.has(noteFolder)) {
+      await ensureFolder(app, noteFolder);
+      ensuredFolders.add(noteFolder);
+    }
     options.onProgress?.(`${index}/${books.length} ${title}`);
     if (index % 10 === 0 || index === books.length) {
       log(`progress ${index}/${books.length}: ${title}`);
@@ -817,27 +1030,37 @@ export async function syncWeread(
 
     try {
       const hasNotes = (entry.noteCount ?? 0) > 0 || (entry.reviewCount ?? 0) > 0;
+      // 公众号文章（book.type === 3）接口与普通书不同，优先走 V1 Cookie 接口
+      const isArticle = (entry.bookType ?? entry.book?.type ?? 0) === 3;
 
       let chapters: WereadChapter[] = [];
       let bookmarks: WereadBookmark[] = [];
       let reviews: WereadReview[] = [];
 
       if (hasNotes) {
-        const marksResult = (await callApi("/book/bookmarklist", {
-          bookId: entry.bookId,
-          synckey: 0,
-        })) as {
+        const marksResult = (await callApi(
+          "/book/bookmarklist",
+          {
+            bookId: entry.bookId,
+            synckey: 0,
+          },
+          isArticle
+        )) as {
           updated?: WereadBookmark[];
           chapters?: WereadChapter[];
         };
 
         const reviewsResult = await fetchAllMineReviewPages<WereadReview>(
           async (synckey, count) =>
-            (await callApi("/review/list/mine", {
-              bookid: entry.bookId,
-              synckey,
-              count,
-            })) as ReviewPage<WereadReview>
+            (await callApi(
+              "/review/list/mine",
+              {
+                bookid: entry.bookId,
+                synckey,
+                count,
+              },
+              isArticle
+            )) as ReviewPage<WereadReview>
         );
 
         chapters = marksResult.chapters ?? [];
@@ -942,9 +1165,11 @@ export async function syncWeread(
       ) {
         progressFetches += 1;
         try {
-          const progress = (await callApi("/book/getprogress", {
-            bookId: entry.bookId,
-          })) as { book?: { readingTime?: number } };
+          const progress = (await callApi(
+            "/book/getprogress",
+            { bookId: entry.bookId },
+            isArticle
+          )) as { book?: { readingTime?: number } };
           const latest = formatReadingTime(Number(progress.book?.readingTime ?? 0));
           if (latest) {
             readingTime = latest;
@@ -958,10 +1183,35 @@ export async function syncWeread(
         }
       }
 
-      const markdown = renderBook(entry.bookId, entry, chapters, items, readingTime);
+      let popular: Array<{ text: string; count?: number }> = [];
+      if (options.popularHighlights && hasNotes) {
+        try {
+          const pop = (await callApi("/book/bestbookmarks", {
+            bookId: entry.bookId,
+            chapterUid: 0,
+            synckey: 0,
+          })) as { items?: Array<{ markText?: string; totalCount?: number }> };
+          popular = (pop.items ?? [])
+            .map((it) => ({
+              text: (it.markText ?? "").trim(),
+              count: Number(it.totalCount ?? 0),
+            }))
+            .filter((it) => Boolean(it.text))
+            .slice(0, 20);
+        } catch {
+          popular = [];
+        }
+      }
+
+      const markdown = renderBook(entry.bookId, entry, chapters, items, readingTime, {
+        accountName: options.accountName,
+        theme: options.theme,
+        popular,
+        template: options.template,
+      });
       const filePath = chooseBookNotePath({
-        folder,
-        baseName: sanitizeFileName(shortTitle(title)),
+        folder: noteFolder,
+        baseName: resolveWereadFileName(options.fileNameFormat, nameTokens),
         bookId: entry.bookId,
         existingPath: generatedPathByBookId.get(entry.bookId),
         ownerByPath,
@@ -1025,6 +1275,12 @@ export async function syncWeread(
         await app.vault.create(filePath, markdown);
       }
 
+      const updatedList = report.updated ?? [];
+      const relPath = filePath.replace(/\.md$/i, "");
+      if (!updatedList.some((item) => item.file === relPath)) {
+        updatedList.push({ title: fullTitle, file: relPath, highlights: items.length });
+        report.updated = updatedList;
+      }
       syncedPathByBookId.set(entry.bookId, filePath);
       report.written += 1;
       options.onBook?.(report.written + report.unchanged + (report.restored ?? 0));

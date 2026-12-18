@@ -20,6 +20,9 @@ import {
 import { BookReaderView, VIEW_TYPE_BOOK_READER } from "./src/bookReader";
 import { discoverAppleBooksDatabases, syncAppleBooksNative } from "./src/appleBooksSync";
 import { syncWeread, WEREAD_GATEWAY, WEREAD_SKILL_VERSION } from "./src/wereadSync";
+import { fetchWereadReadStats, renderWereadReadStatsNote } from "./src/wereadStats";
+import { fetchCookieCloudCookies } from "./src/wereadCookieCloud";
+import { buildWereadCookieHeader, type WereadCookie } from "./src/wereadV1";
 import { ReadingStatsModal } from "./src/stats";
 import { TimelineModal, computeTimeline } from "./src/timeline";
 import { QuoteResolver } from "./src/quoteResolver";
@@ -52,6 +55,14 @@ type ShelfLayout = "grid" | "deck" | "stack" | "coverflow" | "timeline";
 /** iPhone 只保留封面墙和时间线；iPad / 电脑使用完整布局。 */
 const PHONE_LAYOUTS: ShelfLayout[] = ["grid"];
 
+interface WereadAccount {
+  id: string;
+  name: string;
+  apiKey: string;
+  outputDir: string;
+  enabled: boolean;
+}
+
 interface AppleBooksSettings {
   folder: string;
   coverField: string;
@@ -72,6 +83,28 @@ interface AppleBooksSettings {
   wereadBackupDir: string;
   wereadBackupKeep: number;
   wereadOutputDir: string;
+  wereadAccounts: WereadAccount[];
+  wereadActiveAccountId: string;
+  wereadCookieAccountId: string;
+  wereadNoteTemplate: string;
+  wereadTheme: "default" | "quote";
+  wereadFileNameFormat: string;
+  wereadSubfolderMode: "none" | "author" | "category";
+  wereadBlacklist: string;
+  wereadWhitelist: string;
+  wereadPopularHighlights: boolean;
+  wereadStatsDir: string;
+  wereadDailyNoteEnabled: boolean;
+  wereadDailyNoteFolder: string;
+  wereadDailyNoteFormat: string;
+  wereadAutoSyncEnabled: boolean;
+  wereadAutoSyncIntervalMin: number;
+  wereadCookieRefreshEnabled: boolean;
+  wereadCookieRefreshIntervalMin: number;
+  wereadCookieCloudEnabled: boolean;
+  wereadCookieCloudServer: string;
+  wereadCookieCloudUuid: string;
+  wereadCookieCloudPassword: string;
   readerDensity: "comfortable" | "compact" | "minimal";
   readerShowTime: boolean;
   exitEditAfterSave: boolean;
@@ -157,6 +190,28 @@ const DEFAULT_SETTINGS: AppleBooksSettings = {  folder: "",
   wereadBackupDir: ".omnibooks-backup/weread",
   wereadBackupKeep: 5,
   wereadOutputDir: "OmniBooks/微信读书",
+  wereadAccounts: [],
+  wereadActiveAccountId: "default",
+  wereadCookieAccountId: "default",
+  wereadNoteTemplate: "",
+  wereadTheme: "default",
+  wereadFileNameFormat: "{shortTitle}",
+  wereadSubfolderMode: "none",
+  wereadBlacklist: "",
+  wereadWhitelist: "",
+  wereadPopularHighlights: false,
+  wereadStatsDir: "OmniBooks/阅读",
+  wereadDailyNoteEnabled: false,
+  wereadDailyNoteFolder: "",
+  wereadDailyNoteFormat: "YYYY-MM-DD",
+  wereadAutoSyncEnabled: false,
+  wereadAutoSyncIntervalMin: 60,
+  wereadCookieRefreshEnabled: false,
+  wereadCookieRefreshIntervalMin: 720,
+  wereadCookieCloudEnabled: false,
+  wereadCookieCloudServer: "",
+  wereadCookieCloudUuid: "",
+  wereadCookieCloudPassword: "",
   readerDensity: "comfortable",
   readerShowTime: true,
   exitEditAfterSave: true,
@@ -531,6 +586,9 @@ export default class AppleBooksShelfPlugin extends Plugin {
   private pendingReaderPath = "";
   private manualSourcePath = "";
   private readerRequestId = 0;
+  private lastWereadAutoSyncAt = 0;
+  private lastWereadCookieRefreshAt = 0;
+  private wereadAutoSyncing = false;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -559,6 +617,7 @@ export default class AppleBooksShelfPlugin extends Plugin {
       this.startAutoSync();
       this.startFormatWatcher();
     }
+    this.startWereadTimers();
 
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
@@ -682,6 +741,14 @@ export default class AppleBooksShelfPlugin extends Plugin {
       name: "首次使用向导",
       callback: () => {
         this.openSetupWizard();
+      },
+    });
+
+    this.addCommand({
+      id: "sync-weread-stats",
+      name: "同步微信读书阅读统计",
+      callback: () => {
+        void this.syncWereadReadStats();
       },
     });
 
@@ -941,7 +1008,7 @@ export default class AppleBooksShelfPlugin extends Plugin {
     if (file.extension !== "md") return false;
     const dirs = [
       this.settings.booksOutputDir || DEFAULT_SETTINGS.booksOutputDir,
-      this.settings.wereadOutputDir || DEFAULT_SETTINGS.wereadOutputDir,
+      ...this.wereadOutputDirs(),
     ]
       .filter(Boolean)
       .map((dir) => normalizePath(dir));
@@ -1925,89 +1992,180 @@ export default class AppleBooksShelfPlugin extends Plugin {
     })();
   }
 
+  private wereadCachePathFor(account: WereadAccount): string {
+    return account.id === "default"
+      ? this.bridgePath("weread-cache.json")
+      : this.bridgePath(`weread-cache-${account.id}.json`);
+  }
+
+  private wereadBackupDirFor(account: WereadAccount): string {
+    const base = this.settings.wereadBackupDir || ".omnibooks-backup/weread";
+    if (account.id === "default") return base;
+    return `${base.replace(/\/+$/, "")}-${account.id}`;
+  }
+
+  /** 同步所有启用的微信读书账号（每个账号独立目录、缓存、备份与 frontmatter 账号名） */
   async runWereadSync(handlers?: {
     onProgress?: (message: string) => void;
     onBook?: (total: number) => void;
   }): Promise<{ ok: boolean; message: string }> {
     if (!this.settings.wereadEnabled) return { ok: true, message: "" };
-    if (!this.settings.wereadApiKey) {
+    this.ensureWereadAccounts();
+    const activeAccount = this.activeWereadAccount();
+    // 当前账号的 API Key 输入框直接绑定旧字段，先同步进账号对象
+    if (activeAccount && this.settings.wereadApiKey !== undefined) {
+      activeAccount.apiKey = (this.settings.wereadApiKey || "").trim();
+    }
+    const accounts = this.settings.wereadAccounts.filter(
+      (acc) => acc.enabled && acc.apiKey.trim() !== ""
+    );
+    if (accounts.length === 0) {
       return { ok: false, message: "未配置微信读书 API Key" };
     }
 
-    const logLines: string[] = [];
     const logPath = this.bridgePath("sync.log");
+    let logLines: string[] = [];
     const log = (line: string) => {
       logLines.push(`${new Date().toISOString()} ${line}`);
-      void this.app.vault.adapter.write(logPath, logLines.join("\n")).catch(() => undefined);
+      void this.app.vault.adapter
+        .write(logPath, logLines.join("\n"))
+        .catch(() => undefined);
     };
 
-    try {
-      const report = await syncWeread(
-        this.app,
-        this.settings.wereadApiKey,
-        this.settings.wereadOutputDir || "微信读书",
-        {
-          gateway: this.settings.wereadGateway?.trim() || undefined,
-          cachePath: this.bridgePath("weread-cache.json"),
-          backupMode: this.settings.wereadBackupMode ?? "changed",
-          backupDir: this.settings.wereadBackupDir || ".omnibooks-backup/weread",
-          backupKeep: this.settings.wereadBackupKeep ?? 5,
-          onProgress: handlers?.onProgress,
-          onBook: handlers?.onBook,
-          onLog: log,
-          refreshKey: async () => {
-            const key = await this.refreshWereadApiKey();
-            if (key) {
-              new Notice("微信读书 API Key 已过期，已自动更新并继续同步", 5000);
-            }
-            return key;
-          },
-          onKeyRefreshed: async (key) => {
-            this.settings.wereadApiKey = key;
-            await this.saveSettings();
-          },
+    const multiple = accounts.length > 1;
+    const warnings: string[] = [];
+    const errors: string[] = [];
+    const updatedNotes: Array<{ title: string; file: string; highlights: number }> = [];
+    const allReports: Array<Record<string, unknown>> = [];
+    let totalBooks = 0;
+
+    for (const account of accounts) {
+      const label = multiple ? `[${account.name}] ` : "";
+      const accountLog = (line: string) => log(`${label}${line}`);
+      try {
+        const report = await syncWeread(
+          this.app,
+          account.apiKey,
+          account.outputDir || "OmniBooks/微信读书",
+          {
+            gateway: this.settings.wereadGateway?.trim() || undefined,
+            cachePath: this.wereadCachePathFor(account),
+            backupMode: this.settings.wereadBackupMode ?? "changed",
+            backupDir: this.wereadBackupDirFor(account),
+            backupKeep: this.settings.wereadBackupKeep ?? 5,
+            onProgress: handlers?.onProgress
+              ? (message) => handlers.onProgress?.(`${label}${message}`)
+              : undefined,
+            onBook: handlers?.onBook
+              ? (total) => handlers.onBook?.(totalBooks + total)
+              : undefined,
+            onLog: accountLog,
+            refreshKey: async () => {
+              const key = await this.refreshWereadApiKey(account);
+              if (key) {
+                new Notice(
+                  `微信读书${label}API Key 已过期，已自动更新并继续同步`,
+                  5000
+                );
+              }
+              return key;
+            },
+            onKeyRefreshed: async (key) => {
+              account.apiKey = key;
+              if (account.id === this.settings.wereadActiveAccountId) {
+                this.settings.wereadApiKey = key;
+              }
+              await this.saveSettings();
+            },
+            getCookies: () => this.collectWereadCookiesFor(account),
+            popularHighlights: this.settings.wereadPopularHighlights,
+            template: this.settings.wereadNoteTemplate,
+            theme: this.settings.wereadTheme,
+            fileNameFormat: this.settings.wereadFileNameFormat,
+            subfolderMode: this.settings.wereadSubfolderMode,
+            blacklist: this.settings.wereadBlacklist,
+            whitelist: this.settings.wereadWhitelist,
+            accountName: account.name,
+          }
+        );
+        accountLog(`report: ${JSON.stringify(report)}`);
+        totalBooks += report.books;
+        allReports.push({ account: account.name, id: account.id, ...report });
+        await this.app.vault.adapter
+          .write(
+            this.bridgePath(`last-weread-${account.id}.json`),
+            JSON.stringify(report, null, 2)
+          )
+          .catch(() => undefined);
+        if (report.updated) updatedNotes.push(...report.updated);
+
+        if (report.offline) {
+          warnings.push(
+            `${label}接口不可用，已用上次快照（补回 ${report.restored ?? 0} 本）`
+          );
+          continue;
         }
-      );
-      log(`report: ${JSON.stringify(report)}`);
-      void this.app.vault.adapter.write(logPath, logLines.join("\n")).catch(() => undefined);
-
-      await this.app.vault.adapter
-        .write(this.bridgePath("last-weread.json"), JSON.stringify(report, null, 2))
-        .catch(() => undefined);
-
-      if (report.offline) {
-        const restored = report.restored ?? 0;
-        return {
-          ok: true,
-          message: `接口不可用，已用上次快照（补回 ${restored} 本）`,
-        };
+        if (report.failed.length > 0) {
+          errors.push(`${label}${report.failed[0].error}`);
+          continue;
+        }
+        if (report.conflicts) {
+          warnings.push(
+            `${label}有 ${report.conflicts} 处本地与同步内容冲突，两边都已保留，请检查`
+          );
+        }
+        if (report.fallbackMerged) {
+          warnings.push(
+            `${label}${report.fallbackMerged} 篇没有上次同步基准，已保守合并，如出现重复段落请手动删一下`
+          );
+        }
+        if (report.truncatedReviews) {
+          warnings.push(
+            `${label}${report.truncatedReviews} 本书的想法没拉全，可稍后重新同步`
+          );
+        }
+        if (report.v1Fallbacks) {
+          accountLog(`v1 fallbacks: ${report.v1Fallbacks}`);
+          warnings.push(
+            `${label}本次有 ${report.v1Fallbacks} 个接口调用走了 V1 Cookie 兜底`
+          );
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push(`${label}${message}`);
+        await this.app.vault.adapter
+          .write(
+            this.bridgePath("last-weread-error.txt"),
+            `${new Date().toISOString()}\n${message}`
+          )
+          .catch(() => undefined);
       }
-      if (report.failed.length > 0) {
-        return { ok: false, message: report.failed[0].error };
-      }
-      const warnings: string[] = [];
-      if (report.conflicts) {
-        warnings.push(
-          `有 ${report.conflicts} 处本地与同步内容冲突，两边都已保留，请检查`
-        );
-      }
-      if (report.fallbackMerged) {
-        warnings.push(
-          `${report.fallbackMerged} 篇没有上次同步基准，已保守合并，如出现重复段落请手动删一下`
-        );
-      }
-      if (report.truncatedReviews) {
-        warnings.push(`${report.truncatedReviews} 本书的想法没拉全，可稍后重新同步`);
-      }
-      void this.cleanDuplicateNotes();
-      return { ok: true, message: warnings.join("；") };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await this.app.vault.adapter
-        .write(this.bridgePath("last-weread-error.txt"), `${new Date().toISOString()}\n${message}`)
-        .catch(() => undefined);
-      return { ok: false, message };
     }
+
+    void this.app.vault.adapter
+      .write(logPath, logLines.join("\n"))
+      .catch(() => undefined);
+    await this.app.vault.adapter
+      .write(
+        this.bridgePath("last-weread.json"),
+        JSON.stringify(multiple ? allReports : (allReports[0] ?? {}), null, 2)
+      )
+      .catch(() => undefined);
+
+    if (updatedNotes.length > 0 && this.settings.wereadDailyNoteEnabled) {
+      try {
+        await this.updateWereadDailyNote(updatedNotes);
+      } catch (error) {
+        warnings.push(
+          `每日笔记更新失败：${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+    if (errors.length === 0) void this.cleanDuplicateNotes();
+    return {
+      ok: errors.length === 0,
+      message: errors.length > 0 ? errors[0] : warnings.join("；"),
+    };
   }
 
   /** 安装向导点「完成」后的首次同步：边同步边回传进度，部分书入库即通知 */
@@ -2325,7 +2483,7 @@ export default class AppleBooksShelfPlugin extends Plugin {
       this.settings.wereadApiKey = "";
       await this.saveSettings();
       await this.app.vault.adapter
-        .remove(this.bridgePath("weread-cache.json"))
+        .remove(this.wereadCachePathFor(this.activeWereadAccount()))
         .catch(() => undefined);
     }
 
@@ -2406,6 +2564,8 @@ export default class AppleBooksShelfPlugin extends Plugin {
             if (!key) return;
 
             this.settings.wereadApiKey = key;
+            this.settings.wereadCookieAccountId =
+              this.settings.wereadActiveAccountId || "default";
             await this.saveSettings();
             new Notice(
               "已保存微信读书 API Key。这台设备以后会自动使用；其他设备第一次使用时各填一次。",
@@ -2733,6 +2893,7 @@ export default class AppleBooksShelfPlugin extends Plugin {
             fromPartition(partition: string): {
               cookies: {
                 get(filter: { url: string }): Promise<Array<{ name: string; value: string }>>;
+                set(details: { url: string; name: string; value: string }): Promise<void>;
               };
             };
           };
@@ -2748,15 +2909,45 @@ export default class AppleBooksShelfPlugin extends Plugin {
     }
   }
 
-  /**
-   * API Key 失效时重新弄一把：先试 Weread 插件里存的 key / Cookie，
-   * 再试 OmniBooks 自己扫码窗口留下的 Cookie。成功会写入设置。
-   */
-  private async refreshWereadApiKey(): Promise<string | null> {
-    const current = (this.settings.wereadApiKey ?? "").trim();
-    const candidateKeys: string[] = [];
-    const cookieSources: Array<Array<{ name?: string; value?: string }>> = [];
+  /** 把 Cookie 写进 OmniBooks 自己的扫码登录分区（桌面端） */
+  private async writeOwnWereadCookies(
+    cookies: Array<{ name?: string; value?: string }>
+  ): Promise<void> {
+    const nodeRequire = (window as unknown as { require?: (id: string) => unknown }).require;
+    if (Platform.isMobile || !nodeRequire) return;
+    try {
+      const electron = nodeRequire("electron") as {
+        remote?: {
+          session?: {
+            fromPartition(partition: string): {
+              cookies: {
+                set(details: { url: string; name: string; value: string }): Promise<void>;
+              };
+            };
+          };
+        };
+      };
+      const sess = electron.remote?.session?.fromPartition(
+        "persist:omnibooks-weread-login"
+      );
+      if (!sess) return;
+      for (const cookie of cookies) {
+        if (!cookie.name || typeof cookie.value !== "string" || !cookie.value) continue;
+        await sess.cookies.set({
+          url: "https://weread.qq.com",
+          name: cookie.name,
+          value: cookie.value,
+        });
+      }
+    } catch {
+      /* 分区不可写时忽略 */
+    }
+  }
 
+  private async readWereadPluginData(): Promise<{
+    wereadApiKey?: string;
+    cookies?: Array<{ name?: string; value?: string }>;
+  } | null> {
     try {
       const raw = await this.app.vault.adapter.read(
         `${this.app.vault.configDir}/plugins/obsidian-weread-plugin/data.json`
@@ -2765,17 +2956,257 @@ export default class AppleBooksShelfPlugin extends Plugin {
         wereadApiKey?: string;
         cookies?: Array<{ name?: string; value?: string }>;
       };
-      const saved = (parsed.wereadApiKey ?? "").trim();
-      if (saved && saved !== current) candidateKeys.push(saved);
-      if (Array.isArray(parsed.cookies) && parsed.cookies.length > 0) {
-        cookieSources.push(parsed.cookies);
-      }
+      return parsed && typeof parsed === "object" ? parsed : null;
     } catch {
-      /* 没有安装 Weread 插件 */
+      return null;
+    }
+  }
+
+  /**
+   * 收集当前账号可用的微信读书网页 Cookie：
+   * 1) Weread 插件（仅当它保存的 Key 与本账号一致，避免串号）；
+   * 2) OmniBooks 自己扫码登录窗口的分区（仅当属于本账号）。
+   */
+  private async collectWereadCookiesFor(
+    account: WereadAccount
+  ): Promise<WereadCookie[]> {
+    const byName = new Map<string, WereadCookie>();
+    const pluginData = await this.readWereadPluginData();
+    const accountKey = (account.apiKey || "").trim();
+    const pluginKey = (pluginData?.wereadApiKey ?? "").trim();
+    // 默认账号沿用 Weread 插件的 Cookie（即使本地 Key 过期/被替换）；
+    // 其他账号只有在 Key 一致时才用，避免串号。
+    const samePluginAccount =
+      account.id === "default" || !accountKey || !pluginKey || pluginKey === accountKey;
+    if (pluginData && samePluginAccount && Array.isArray(pluginData.cookies)) {
+      for (const cookie of pluginData.cookies) {
+        if (!cookie?.name || typeof cookie.value !== "string" || !cookie.value) continue;
+        byName.set(cookie.name, { name: cookie.name, value: cookie.value });
+      }
+    }
+    const cookieAccount = this.settings.wereadCookieAccountId || "default";
+    if (cookieAccount === account.id) {
+      for (const cookie of await this.readOwnWereadCookies()) {
+        if (!cookie?.name || typeof cookie.value !== "string" || !cookie.value) continue;
+        byName.set(cookie.name, { name: cookie.name, value: cookie.value });
+      }
+    }
+    return [...byName.values()];
+  }
+
+  /** 把刷新的 Cookie 写回来源：Weread 插件 data.json 与自己的分区 */
+  private async storeWereadCookies(
+    cookies: Array<{ name?: string; value?: string }>
+  ): Promise<void> {
+    const valid = cookies.filter(
+      (cookie): cookie is { name: string; value: string } =>
+        Boolean(cookie?.name) && typeof cookie?.value === "string" && cookie.value !== ""
+    );
+    if (valid.length === 0) return;
+    await this.writeOwnWereadCookies(valid);
+    const pluginPath = `${this.app.vault.configDir}/plugins/obsidian-weread-plugin/data.json`;
+    try {
+      const raw = await this.app.vault.adapter.read(pluginPath);
+      const parsed = JSON.parse(raw) as {
+        cookies?: Array<{ name?: string; value?: string }>;
+        [key: string]: unknown;
+      };
+      const existing = Array.isArray(parsed.cookies) ? parsed.cookies : [];
+      const byName = new Map(existing.map((cookie) => [cookie.name ?? "", cookie]));
+      for (const cookie of valid) {
+        const old = byName.get(cookie.name) ?? { name: cookie.name, value: cookie.value };
+        old.value = cookie.value;
+        byName.set(cookie.name, old);
+      }
+      parsed.cookies = [...byName.values()];
+      await this.app.vault.adapter.write(pluginPath, JSON.stringify(parsed, null, 2));
+    } catch {
+      /* 没装 Weread 插件或数据损坏 */
+    }
+  }
+
+  /** 解析 HTTP set-cookie 头（requestUrl 可能给字符串或数组） */
+  private extractSetCookiePairs(header: unknown): Array<{ name: string; value: string }> {
+    const list: string[] = Array.isArray(header)
+      ? header.map((item) => String(item))
+      : typeof header === "string"
+        ? [header]
+        : [];
+    const pairs: Array<{ name: string; value: string }> = [];
+    const split = (text: string): string[] => text.split(/,(?=\s*[A-Za-z0-9_\-]+=)/);
+    for (const raw of list) {
+      for (const chunk of split(raw)) {
+        const first = chunk.split(";")[0]?.trim() ?? "";
+        const eq = first.indexOf("=");
+        if (eq <= 0) continue;
+        const name = first.slice(0, eq).trim();
+        const value = first.slice(eq + 1).trim();
+        if (name && value) pairs.push({ name, value });
+      }
+    }
+    return pairs;
+  }
+
+  /**
+   * 刷新网页版 Cookie：带现有 Cookie 请求 HEAD，合并 set-cookie，再验证登录态。
+   * 返回是否有效（不发 Notice，调用方决定提示）。
+   */
+  async refreshWereadCookies(): Promise<boolean> {
+    const account = this.activeWereadAccount();
+    const cookies = await this.collectWereadCookiesFor(account);
+    if (cookies.length === 0) return false;
+    try {
+      const response = await requestUrl({
+        url: "https://weread.qq.com",
+        method: "HEAD",
+        headers: {
+          Cookie: buildWereadCookieHeader(cookies),
+          "User-Agent": "Mozilla/5.0",
+        },
+        throw: false,
+      });
+      const pairs = this.extractSetCookiePairs(
+        response.headers?.["set-cookie"] ?? response.headers?.["Set-Cookie"]
+      );
+      if (pairs.length > 0) await this.storeWereadCookies(pairs);
+      const latest = await this.collectWereadCookiesFor(account);
+      const check = await requestUrl({
+        url: "https://weread.qq.com/api/user/notebook",
+        method: "GET",
+        headers: {
+          Cookie: buildWereadCookieHeader(latest),
+          "User-Agent": "Mozilla/5.0",
+          Accept: "application/json",
+        },
+        throw: false,
+      });
+      const json = check.json as { books?: unknown; errCode?: number; errcode?: number } | undefined;
+      const authFailed =
+        check.status >= 400 ||
+        Number(json?.errCode ?? json?.errcode ?? 0) !== 0;
+      return !authFailed && Array.isArray(json?.books);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 从 CookieCloud 拉取并解密 Cookie，写入本机登录态 */
+  async syncWereadCookiesFromCloud(notify = true): Promise<boolean> {
+    const config = {
+      server: (this.settings.wereadCookieCloudServer || "").trim(),
+      uuid: (this.settings.wereadCookieCloudUuid || "").trim(),
+      password: this.settings.wereadCookieCloudPassword || "",
+    };
+    if (!config.server || !config.uuid || !config.password) {
+      if (notify) new Notice("请先填写 CookieCloud 服务器、UUID 和密码");
+      return false;
+    }
+    try {
+      const cookies = await fetchCookieCloudCookies(config, async (opts) => {
+        // CookieCloud 返回的是裸 base64 密文；Obsidian requestUrl 会对它尝试
+        // JSON.parse 报错，所以桌面端直接用 Node http/https 取原始文本。
+        const nodeRequire = (
+          window as unknown as { require?: (id: string) => unknown }
+        ).require;
+        if (!Platform.isMobile && nodeRequire) {
+          try {
+            const url = new URL(opts.url);
+            const mod = nodeRequire(url.protocol === "https:" ? "https" : "http") as {
+              request(
+                target: URL,
+                options: { method: string; headers: Record<string, string> },
+                callback: (res: {
+                  statusCode?: number;
+                  on(event: string, cb: (chunk?: unknown) => void): void;
+                }) => void
+              ): {
+                on(event: string, cb: (error: unknown) => void): void;
+                write(data: string): void;
+                end(): void;
+              };
+            };
+            return await new Promise<{ status?: number; text?: string }>((resolve, reject) => {
+              const req = mod.request(
+                url,
+                { method: opts.method, headers: opts.headers ?? {} },
+                (res) => {
+                  const chunks: Buffer[] = [];
+                  res.on("data", (chunk) => chunks.push(Buffer.from(chunk as Uint8Array)));
+                  res.on("end", () => {
+                    resolve({
+                      status: res.statusCode,
+                      text: Buffer.concat(chunks).toString("utf8"),
+                    });
+                  });
+                }
+              );
+              req.on("error", (error) => reject(error));
+              if (opts.body) req.write(opts.body);
+              req.end();
+            });
+          } catch {
+            /* 桌面端原始请求失败时再试 requestUrl */
+          }
+        }
+        const res = await requestUrl({
+          url: opts.url,
+          method: opts.method,
+          headers: opts.headers,
+          body: opts.body,
+          throw: opts.throw ?? false,
+        });
+        return { status: res.status, text: res.text, json: res.json };
+      });
+      const wereadCookies = cookies.filter(
+        (cookie) =>
+          !cookie.domain || cookie.domain.includes("weread.qq.com")
+      );
+      if (wereadCookies.length === 0) {
+        if (notify) new Notice("CookieCloud 里没有微信读书 Cookie");
+        return false;
+      }
+      await this.storeWereadCookies(wereadCookies);
+      this.settings.wereadCookieAccountId =
+        this.settings.wereadActiveAccountId || "default";
+      await this.saveSettings();
+      if (notify) new Notice(`已从 CookieCloud 导入 ${wereadCookies.length} 个微信读书 Cookie`);
+      return true;
+    } catch (error) {
+      if (notify) {
+        new Notice(
+          `CookieCloud 导入失败：${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      return false;
+    }
+  }
+
+  /**
+   * API Key 失效时重新弄一把：先试 Weread 插件里存的 key / Cookie，
+   * 再试 OmniBooks 自己扫码窗口留下的 Cookie。成功会写入对应账号。
+   */
+  private async refreshWereadApiKey(account?: WereadAccount): Promise<string | null> {
+    const target = account ?? this.activeWereadAccount();
+    const current = (target.apiKey || this.settings.wereadApiKey || "").trim();
+    const candidateKeys: string[] = [];
+    const cookieSources: Array<Array<{ name?: string; value?: string }>> = [];
+
+    const pluginData = await this.readWereadPluginData();
+    if (pluginData) {
+      const pluginKey = (pluginData.wereadApiKey ?? "").trim();
+      const sameAccount =
+        target.id === "default" || !current || !pluginKey || pluginKey === current;
+      if (sameAccount && pluginKey && pluginKey !== current) candidateKeys.push(pluginKey);
+      if (sameAccount && Array.isArray(pluginData.cookies) && pluginData.cookies.length > 0) {
+        cookieSources.push(pluginData.cookies);
+      }
     }
 
-    const ownCookies = await this.readOwnWereadCookies();
-    if (ownCookies.length > 0) cookieSources.push(ownCookies);
+    const cookieAccount = this.settings.wereadCookieAccountId || "default";
+    if (cookieAccount === target.id) {
+      const ownCookies = await this.readOwnWereadCookies();
+      if (ownCookies.length > 0) cookieSources.push(ownCookies);
+    }
 
     for (const cookies of cookieSources) {
       const key = await this.fetchWereadKeyFromCookies(cookies);
@@ -2784,7 +3215,10 @@ export default class AppleBooksShelfPlugin extends Plugin {
 
     for (const key of candidateKeys) {
       if ((await this.checkWereadKey(key)) === true) {
-        this.settings.wereadApiKey = key;
+        target.apiKey = key;
+        if (target.id === this.settings.wereadActiveAccountId) {
+          this.settings.wereadApiKey = key;
+        }
         await this.saveSettings();
         return key;
       }
@@ -2800,6 +3234,163 @@ export default class AppleBooksShelfPlugin extends Plugin {
     const result = await this.runWereadSync();
     new Notice(result.ok ? result.message || "微信读书已更新" : `微信读书更新失败：${result.message}`);
     if (result.ok) this.refreshViews();
+  }
+
+  /** 拉取微信读书阅读统计并写入统计笔记（每个启用的账号一篇） */
+  async syncWereadReadStats(notify = true): Promise<{ ok: boolean; message: string }> {
+    this.ensureWereadAccounts();
+    const accounts = this.settings.wereadAccounts.filter(
+      (acc) => acc.enabled && acc.apiKey.trim() !== ""
+    );
+    if (accounts.length === 0) {
+      if (notify) new Notice("未配置微信读书 API Key");
+      return { ok: false, message: "未配置微信读书 API Key" };
+    }
+    const dir = normalizePath(this.settings.wereadStatsDir || "OmniBooks/阅读");
+    await this.ensureFolderPath(dir);
+    const errors: string[] = [];
+    for (const account of accounts) {
+      try {
+        const stats = await fetchWereadReadStats(
+          account.apiKey,
+          async (opts) => {
+            const res = await requestUrl({
+              url: opts.url,
+              method: opts.method,
+              headers: opts.headers,
+              body: opts.body,
+              throw: opts.throw ?? false,
+            });
+            return { status: res.status, json: res.json };
+          },
+          this.settings.wereadGateway?.trim() || undefined
+        );
+        const note = renderWereadReadStatsNote({ ...stats, updatedAt: new Date() });
+        const suffix =
+          accounts.length > 1
+            ? `-${account.name.replace(/[\\/:*?"<>|]/g, "-")}`
+            : "";
+        const path = normalizePath(`${dir}/微信读书阅读统计${suffix}.md`);
+        const existing = this.app.vault.getAbstractFileByPath(path);
+        if (existing instanceof TFile) await this.app.vault.modify(existing, note);
+        else await this.app.vault.create(path, note);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        errors.push(accounts.length > 1 ? `${account.name}：${msg}` : msg);
+      }
+    }
+    if (errors.length > 0) {
+      if (notify) new Notice(`微信读书阅读统计同步失败：${errors[0]}`, 8000);
+      return { ok: false, message: errors[0] };
+    }
+    if (notify) new Notice("已更新微信读书阅读统计笔记");
+    return { ok: true, message: "" };
+  }
+
+  private formatWereadDailyName(format: string, date: Date): string {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const text = (format || "YYYY-MM-DD")
+      .replace(/YYYY/g, String(date.getFullYear()))
+      .replace(/MM/g, pad(date.getMonth() + 1))
+      .replace(/DD/g, pad(date.getDate()))
+      .replace(/[\\/:*?"<>|]/g, "-")
+      .trim();
+    return (
+      text ||
+      `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    );
+  }
+
+  /** 把本次同步改动过的书追加进当天每日笔记（用标记块，重复运行会替换） */
+  private async updateWereadDailyNote(
+    updated: Array<{ title: string; file: string; highlights: number }>
+  ): Promise<void> {
+    if (!this.settings.wereadDailyNoteEnabled || updated.length === 0) return;
+    const folderRaw = (this.settings.wereadDailyNoteFolder || "")
+      .trim()
+      .replace(/^\/+|\/+$/g, "");
+    const folder = folderRaw ? normalizePath(folderRaw) : "";
+    const name = this.formatWereadDailyName(
+      this.settings.wereadDailyNoteFormat || "YYYY-MM-DD",
+      new Date()
+    );
+    if (folder) await this.ensureFolderPath(folder);
+    const path = folder ? `${folder}/${name}.md` : `${name}.md`;
+    const start = "<!-- omnibooks-weread start -->";
+    const end = "<!-- omnibooks-weread end -->";
+    const list = updated.map((item) => {
+      const label = item.title.replace(/[|\[\]\n]/g, " ");
+      return `- [[${item.file}|${label}]]（${item.highlights} 条笔记）`;
+    });
+    const block = [start, "## 微信读书同步", ...list, end].join("\n");
+    const adapter = this.app.vault.adapter;
+    let existing = "";
+    try {
+      if (await adapter.exists(path)) existing = await adapter.read(path);
+    } catch {
+      existing = "";
+    }
+    const startIdx = existing.indexOf(start);
+    const endIdx = existing.indexOf(end);
+    let next: string;
+    if (startIdx >= 0 && endIdx > startIdx) {
+      next =
+        existing.slice(0, startIdx) + block + existing.slice(endIdx + end.length);
+    } else {
+      next = existing
+        ? `${existing.replace(/\n+$/, "")}\n\n${block}\n`
+        : `${block}\n`;
+    }
+    await adapter.write(path, next);
+  }
+
+  private startWereadTimers(): void {
+    this.registerInterval(
+      window.setInterval(() => {
+        void this.tickWereadAutoSync();
+      }, 60_000)
+    );
+    this.registerInterval(
+      window.setInterval(() => {
+        void this.tickWereadCookieRefresh();
+      }, 60_000)
+    );
+  }
+
+  private async tickWereadAutoSync(): Promise<void> {
+    if (!this.settings.wereadAutoSyncEnabled || !this.settings.wereadEnabled) return;
+    const minutes = Math.max(5, Number(this.settings.wereadAutoSyncIntervalMin) || 60);
+    if (Date.now() - this.lastWereadAutoSyncAt < minutes * 60_000) return;
+    if (this.wereadAutoSyncing) return;
+    this.wereadAutoSyncing = true;
+    this.lastWereadAutoSyncAt = Date.now();
+    try {
+      const result = await this.runWereadSync();
+      if (result.ok) {
+        if (result.message) new Notice(`微信读书自动同步：${result.message}`, 5000);
+        this.refreshViews();
+      } else {
+        new Notice(`微信读书自动同步失败：${result.message}`, 8000);
+      }
+    } finally {
+      this.wereadAutoSyncing = false;
+    }
+  }
+
+  private async tickWereadCookieRefresh(): Promise<void> {
+    if (!this.settings.wereadCookieRefreshEnabled) return;
+    const minutes = Math.max(
+      30,
+      Number(this.settings.wereadCookieRefreshIntervalMin) || 720
+    );
+    if (Date.now() - this.lastWereadCookieRefreshAt < minutes * 60_000) return;
+    this.lastWereadCookieRefreshAt = Date.now();
+    let ok = await this.refreshWereadCookies();
+    if (!ok && this.settings.wereadCookieCloudEnabled) {
+      const imported = await this.syncWereadCookiesFromCloud(false);
+      if (imported) ok = await this.refreshWereadCookies();
+    }
+    if (ok) this.lastWereadAutoSyncAt = 0;
   }
 
   private startRequestWatcher(): void {
@@ -2952,6 +3543,96 @@ export default class AppleBooksShelfPlugin extends Plugin {
     const modules = new Set(savedModules.length ? savedModules : DEFAULT_SETTINGS.aiModules);
     if (savedModules.includes("months")) modules.add("completion");
     this.settings.aiModules = [...modules].filter((id) => validModules.has(id));
+
+    // 多账号迁移：旧版单账号字段 → 账号列表第一项
+    this.ensureWereadAccounts();
+    const activeAccount = this.activeWereadAccount();
+    if (activeAccount) {
+      this.settings.wereadApiKey = activeAccount.apiKey;
+      this.settings.wereadOutputDir = activeAccount.outputDir;
+    }
+  }
+
+  /** 保证至少有一个微信读书账号，并修正列表字段 */
+  ensureWereadAccounts(): void {
+    const hadAccounts =
+      Array.isArray(this.settings.wereadAccounts) &&
+      this.settings.wereadAccounts.length > 0;
+    let accounts = Array.isArray(this.settings.wereadAccounts)
+      ? this.settings.wereadAccounts
+      : [];
+    accounts = accounts
+      .filter((acc) => acc && typeof acc.id === "string" && acc.id.trim() !== "")
+      .map((acc) => ({
+        id: acc.id,
+        name: (acc.name || acc.id).trim(),
+        apiKey: typeof acc.apiKey === "string" ? acc.apiKey : "",
+        outputDir:
+          (typeof acc.outputDir === "string" && acc.outputDir.trim()) ||
+          this.settings.wereadOutputDir ||
+          DEFAULT_SETTINGS.wereadOutputDir,
+        enabled: acc.enabled !== false,
+      }));
+    if (accounts.length === 0) {
+      accounts = [
+        {
+          id: "default",
+          name: "默认账号",
+          apiKey: this.settings.wereadApiKey || "",
+          outputDir:
+            this.settings.wereadOutputDir || DEFAULT_SETTINGS.wereadOutputDir,
+          enabled: true,
+        },
+      ];
+      this.settings.wereadActiveAccountId = "default";
+    }
+    const seen = new Set<string>();
+    accounts = accounts.filter((acc) =>
+      seen.has(acc.id) ? false : (seen.add(acc.id), true)
+    );
+    this.settings.wereadAccounts = accounts;
+    if (
+      !this.settings.wereadActiveAccountId ||
+      !accounts.some((acc) => acc.id === this.settings.wereadActiveAccountId)
+    ) {
+      this.settings.wereadActiveAccountId = accounts[0].id;
+    }
+    if (
+      !this.settings.wereadCookieAccountId ||
+      !accounts.some((acc) => acc.id === this.settings.wereadCookieAccountId)
+    ) {
+      this.settings.wereadCookieAccountId = this.settings.wereadActiveAccountId;
+    }
+    const active =
+      accounts.find((acc) => acc.id === this.settings.wereadActiveAccountId) ??
+      accounts[0];
+    if (!active.apiKey && accounts.length === 1 && active.id === "default" && !hadAccounts) {
+      active.apiKey = this.settings.wereadApiKey || "";
+    }
+  }
+
+  /** 所有启用账号的输出目录（含当前账号），用于书架/时间线/AI 扫描 */
+  wereadOutputDirs(): string[] {
+    this.ensureWereadAccounts();
+    const dirs = this.settings.wereadAccounts
+      .map((acc) => normalizePath(acc.outputDir || DEFAULT_SETTINGS.wereadOutputDir))
+      .filter(Boolean);
+    const current = normalizePath(
+      this.settings.wereadOutputDir || DEFAULT_SETTINGS.wereadOutputDir
+    );
+    if (current && !dirs.includes(current)) dirs.push(current);
+    return [...new Set(dirs)];
+  }
+
+  activeWereadAccount(): WereadAccount {
+    if (!Array.isArray(this.settings.wereadAccounts) || this.settings.wereadAccounts.length === 0) {
+      this.ensureWereadAccounts();
+    }
+    return (
+      this.settings.wereadAccounts.find(
+        (acc) => acc.id === this.settings.wereadActiveAccountId
+      ) ?? this.settings.wereadAccounts[0]
+    );
   }
 
   private visiblePropertyKeys = new Set<string>();
@@ -3013,6 +3694,14 @@ export default class AppleBooksShelfPlugin extends Plugin {
   }
 
   async saveSettings(): Promise<void> {
+    // 旧字段（wereadApiKey / wereadOutputDir）始终镜像当前账号
+    const active = this.activeWereadAccount();
+    if (active) {
+      active.apiKey = this.settings.wereadApiKey ?? "";
+      if (this.settings.wereadOutputDir) {
+        active.outputDir = this.settings.wereadOutputDir;
+      }
+    }
     await this.saveData(this.settings);
     this.applyHiddenFolders();
     this.applyPropertyVisibility();
@@ -3822,7 +4511,7 @@ export class AppleBooksShelfView extends ItemView {
 
       const events = await computeTimeline(this.app, [
         this.plugin.settings.booksOutputDir || "OmniBooks/苹果图书",
-        this.plugin.settings.wereadOutputDir || "OmniBooks/微信读书",
+        ...this.plugin.wereadOutputDirs(),
       ]);
 
       panel.empty();
@@ -3950,7 +4639,7 @@ export class AppleBooksShelfView extends ItemView {
     const query = this.query.trim().toLowerCase();
 
     const appleDir = normalizePath(this.plugin.settings.booksOutputDir || "OmniBooks/苹果图书");
-    const wereadDir = normalizePath(this.plugin.settings.wereadOutputDir || "OmniBooks/微信读书");
+    const wereadDirs = this.plugin.wereadOutputDirs();
 
     const list = this.books.filter((book) => {
       if (this.statusFilter !== "全部" && book.status !== this.statusFilter) return false;
@@ -3962,7 +4651,12 @@ export class AppleBooksShelfView extends ItemView {
         if (!shelved) return false;
       }
       if (this.sourceFilter === "apple" && !book.file.path.startsWith(`${appleDir}/`)) return false;
-      if (this.sourceFilter === "weread" && !book.file.path.startsWith(`${wereadDir}/`)) return false;
+      if (
+        this.sourceFilter === "weread" &&
+        !wereadDirs.some((dir) => book.file.path.startsWith(`${dir}/`))
+      ) {
+        return false;
+      }
       if (!query) return true;
       return (
         book.title.toLowerCase().includes(query) ||
@@ -5708,7 +6402,7 @@ export class AppleBooksShelfView extends ItemView {
 
     const events = await computeTimeline(this.app, [
       this.plugin.settings.booksOutputDir || "OmniBooks/苹果图书",
-      this.plugin.settings.wereadOutputDir || "OmniBooks/微信读书",
+      ...this.plugin.wereadOutputDirs(),
     ]);
 
     wrap.empty();
@@ -6590,7 +7284,7 @@ export class AppleBooksShelfView extends ItemView {
 
   private openBook(book: Book): void {
     const appleDir = normalizePath(this.plugin.settings.booksOutputDir || "苹果图书");
-    const wereadDir = normalizePath(this.plugin.settings.wereadOutputDir || "微信读书");
+    const wereadDirs = this.plugin.wereadOutputDirs();
     const frontmatter = this.app.metadataCache.getFileCache(book.file)?.frontmatter;
     const looksLikeBookNote = Boolean(
       frontmatter &&
@@ -6599,10 +7293,10 @@ export class AppleBooksShelfView extends ItemView {
 
     if (
       book.file.path.startsWith(`${appleDir}/`) ||
-      book.file.path.startsWith(`${wereadDir}/`) ||
+      wereadDirs.some((dir) => book.file.path.startsWith(`${dir}/`)) ||
       looksLikeBookNote
     ) {
-      const preferred = [appleDir, wereadDir];
+      const preferred = [appleDir, ...wereadDirs];
       const sorted = [...book.files].sort((a, b) => {
         const score = (path: string) =>
           preferred.some((dir) => dir && path.startsWith(`${dir}/`)) ? 0 : 1;
@@ -7674,6 +8368,391 @@ class AppleBooksShelfSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           })
       );
+
+    // ---------- 多账号 ----------
+    this.plugin.ensureWereadAccounts();
+    new Setting(containerEl).setName("微信读书多账号").setHeading();
+    containerEl.createEl("p", {
+      cls: "setting-item-description",
+      text: "每个账号有独立的 API Key、笔记文件夹、缓存和备份；同步时所有启用的账号依次进行，笔记 frontmatter 会写入 wereadAccount。",
+    });
+    for (const account of this.plugin.settings.wereadAccounts) {
+      const isActive = account.id === this.plugin.settings.wereadActiveAccountId;
+      const row = new Setting(containerEl)
+        .setName(`账号：${account.name}${isActive ? "（当前）" : ""}`)
+        .setDesc(
+          `${account.enabled ? "已启用" : "已停用"} · ${
+            account.apiKey
+              ? `${account.apiKey.slice(0, 6)}…${account.apiKey.slice(-4)}`
+              : "未配置 Key"
+          } · ${account.outputDir}`
+        );
+      row.addText((text) =>
+        text
+          .setPlaceholder("账号名")
+          .setValue(account.name)
+          .onChange(async (value) => {
+            const name = value.trim();
+            if (name) account.name = name;
+            await this.plugin.saveSettings();
+          })
+      );
+      if (!isActive) {
+        row.addButton((button) =>
+          button.setButtonText("设为当前").onClick(async () => {
+            this.plugin.settings.wereadActiveAccountId = account.id;
+            this.plugin.settings.wereadApiKey = account.apiKey;
+            this.plugin.settings.wereadOutputDir = account.outputDir;
+            await this.plugin.saveSettings();
+            this.display();
+          })
+        );
+      }
+      row.addButton((button) =>
+        button
+          .setButtonText(account.enabled ? "停用" : "启用")
+          .onClick(async () => {
+            account.enabled = !account.enabled;
+            await this.plugin.saveSettings();
+            this.display();
+          })
+      );
+      if (this.plugin.settings.wereadAccounts.length > 1) {
+        row.addButton((button) =>
+          button.setButtonText("删除").onClick(async () => {
+            this.plugin.settings.wereadAccounts = this.plugin.settings.wereadAccounts.filter(
+              (item) => item.id !== account.id
+            );
+            if (isActive) {
+              const next = this.plugin.settings.wereadAccounts[0];
+              this.plugin.settings.wereadActiveAccountId = next.id;
+              this.plugin.settings.wereadApiKey = next.apiKey;
+              this.plugin.settings.wereadOutputDir = next.outputDir;
+            }
+            await this.plugin.saveSettings();
+            this.display();
+          })
+        );
+      }
+    }
+
+    let newAccountName = "";
+    let newAccountKey = "";
+    let newAccountDir = "";
+    new Setting(containerEl)
+      .setName("添加账号")
+      .setDesc("添加后会设为当前账号；可先填写 API Key，或添加后用上方「扫码获取」写入。每个账号默认写入 OmniBooks/微信读书/账号名。")
+      .addText((text) =>
+        text.setPlaceholder("账号名，如：工作号").onChange((value) => {
+          newAccountName = value.trim();
+        })
+      )
+      .addText((text) =>
+        text.setPlaceholder("API Key（可稍后填）").onChange((value) => {
+          newAccountKey = value.trim();
+        })
+      )
+      .addText((text) =>
+        text.setPlaceholder("输出文件夹（可留空）").onChange((value) => {
+          newAccountDir = value.trim();
+        })
+      )
+      .addButton((button) =>
+        button.setButtonText("添加账号").onClick(async () => {
+          const accountsNow = this.plugin.settings.wereadAccounts;
+          const name = newAccountName || `账号 ${accountsNow.length + 1}`;
+          const account: WereadAccount = {
+            id: `acc_${Date.now().toString(36)}`,
+            name,
+            apiKey: newAccountKey,
+            outputDir:
+              newAccountDir ||
+              `${DEFAULT_SETTINGS.wereadOutputDir}/${name.replace(/[\\/:*?"<>|]/g, "-")}`,
+            enabled: true,
+          };
+          accountsNow.push(account);
+          this.plugin.settings.wereadActiveAccountId = account.id;
+          this.plugin.settings.wereadApiKey = account.apiKey;
+          this.plugin.settings.wereadOutputDir = account.outputDir;
+          await this.plugin.saveSettings();
+          this.display();
+        })
+      );
+
+    // ---------- 排版 / 模板 / 过滤 ----------
+    new Setting(containerEl).setName("笔记排版").setHeading();
+    new Setting(containerEl)
+      .setName("文件名格式")
+      .setDesc("可用 {title} 完整书名、{shortTitle} 去括号书名（默认）、{author}、{bookId}、{category}。同名书会自动加 bookId 后缀避免覆盖。")
+      .addText((text) =>
+        text
+          .setPlaceholder("{shortTitle}")
+          .setValue(this.plugin.settings.wereadFileNameFormat || "{shortTitle}")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadFileNameFormat =
+              value.trim() || "{shortTitle}";
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("子目录分组")
+      .setDesc("按作者或分类把微信读书笔记分到子文件夹；已有笔记会沿用原路径。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("none", "不分子目录")
+          .addOption("author", "按作者")
+          .addOption("category", "按分类")
+          .setValue(this.plugin.settings.wereadSubfolderMode || "none")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadSubfolderMode =
+              value as typeof this.plugin.settings.wereadSubfolderMode;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("同步主题")
+      .setDesc("default 沿用原排版；quote 会把划线正文渲染成 Markdown 引用块。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("default", "默认")
+          .addOption("quote", "引用块主题")
+          .setValue(this.plugin.settings.wereadTheme || "default")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadTheme =
+              value as typeof this.plugin.settings.wereadTheme;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("自定义模板")
+      .setDesc("留空使用内置排版。支持 {{title}}、{{author}}、{{bookId}}、{{cover}}、{{status}}、{{progress}}、{{readingTime}}、{{lastRead}}、{{highlights}}、{{tags}}，以及 {% for h in items %}…{{h.text}}…{{h.note}}…{{h.chapter}}…{{h.time}}…{{h.link}}…{{h.index}}…{% endfor %}、{% for p in popular %}…{% endfor %}、{% for t in tags %}…{% endfor %}。")
+      .addTextArea((area) => {
+        area.inputEl.rows = 8;
+        area.inputEl.addClass("abs-weread-template-input");
+        area
+          .setPlaceholder("---\ntitle: \"{{title}}\"\n---\n{% for h in items %}## {{h.chapter}}\n{{h.text}}\n{% endfor %}")
+          .setValue(this.plugin.settings.wereadNoteTemplate || "")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadNoteTemplate = value;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("黑名单")
+      .setDesc("换行或逗号分隔的关键词；匹配书名/作者/bookId 的书不同步，已生成的笔记不删除。")
+      .addTextArea((area) => {
+        area.inputEl.rows = 3;
+        area
+          .setPlaceholder("例如：小说，某作者")
+          .setValue(this.plugin.settings.wereadBlacklist || "")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadBlacklist = value;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("白名单")
+      .setDesc("非空时只同步匹配关键词的书（同样匹配书名/作者/bookId），优先级高于黑名单。")
+      .addTextArea((area) => {
+        area.inputEl.rows = 3;
+        area
+          .setPlaceholder("留空表示同步全部")
+          .setValue(this.plugin.settings.wereadWhitelist || "")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadWhitelist = value;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName("同步热门划线")
+      .setDesc("开启后为有笔记的书额外请求 /book/bestbookmarks（最多 20 条），追加「## 热门划线」小节。会增加接口调用。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(Boolean(this.plugin.settings.wereadPopularHighlights))
+          .onChange(async (value) => {
+            this.plugin.settings.wereadPopularHighlights = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    // ---------- 阅读统计 / 每日笔记 ----------
+    new Setting(containerEl).setName("阅读统计与每日笔记").setHeading();
+    new Setting(containerEl)
+      .setName("阅读统计笔记文件夹")
+      .setDesc("「同步微信读书阅读统计」命令生成的统计笔记存放位置。")
+      .addText((text) =>
+        text
+          .setPlaceholder("OmniBooks/阅读")
+          .setValue(this.plugin.settings.wereadStatsDir || "OmniBooks/阅读")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadStatsDir =
+              value.trim() || "OmniBooks/阅读";
+            await this.plugin.saveSettings();
+          })
+      )
+      .addButton((button) =>
+        button.setButtonText("同步阅读统计").onClick(async () => {
+          await this.plugin.syncWereadReadStats();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("写入每日笔记")
+      .setDesc("同步有新改动时，把书目链接追加到当天每日笔记的标记块里（重复运行会替换标记块）。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(Boolean(this.plugin.settings.wereadDailyNoteEnabled))
+          .onChange(async (value) => {
+            this.plugin.settings.wereadDailyNoteEnabled = value;
+            await this.plugin.saveSettings();
+          })
+      );
+    new Setting(containerEl)
+      .setName("每日笔记文件夹")
+      .setDesc("留空表示库根目录。")
+      .addText((text) =>
+        text
+          .setPlaceholder("例如：Daily")
+          .setValue(this.plugin.settings.wereadDailyNoteFolder || "")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadDailyNoteFolder = value.trim();
+            await this.plugin.saveSettings();
+          })
+      );
+    new Setting(containerEl)
+      .setName("每日笔记文件名格式")
+      .setDesc("支持 YYYY / MM / DD，例如 YYYY-MM-DD。")
+      .addText((text) =>
+        text
+          .setPlaceholder("YYYY-MM-DD")
+          .setValue(this.plugin.settings.wereadDailyNoteFormat || "YYYY-MM-DD")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadDailyNoteFormat =
+              value.trim() || "YYYY-MM-DD";
+            await this.plugin.saveSettings();
+          })
+      );
+
+    // ---------- 自动化 / Cookie ----------
+    new Setting(containerEl).setName("自动化与 Cookie").setHeading();
+    new Setting(containerEl)
+      .setName("定时同步微信读书")
+      .setDesc("Obsidian 开着时按间隔自动同步所有启用的微信读书账号（最少 5 分钟）。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(Boolean(this.plugin.settings.wereadAutoSyncEnabled))
+          .onChange(async (value) => {
+            this.plugin.settings.wereadAutoSyncEnabled = value;
+            await this.plugin.saveSettings();
+          })
+      );
+    new Setting(containerEl)
+      .setName("定时同步间隔（分钟）")
+      .setDesc("默认 60 分钟，最少 5 分钟。")
+      .addText((text) =>
+        text
+          .setPlaceholder("60")
+          .setValue(String(this.plugin.settings.wereadAutoSyncIntervalMin || 60))
+          .onChange(async (value) => {
+            const minutes = Math.max(5, Math.round(Number(value) || 60));
+            this.plugin.settings.wereadAutoSyncIntervalMin = minutes;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("定时刷新 Cookie")
+      .setDesc("按间隔请求微信读书网页版刷新 Cookie 并验证登录态；也用于 V1 兜底与公众号内容。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(Boolean(this.plugin.settings.wereadCookieRefreshEnabled))
+          .onChange(async (value) => {
+            this.plugin.settings.wereadCookieRefreshEnabled = value;
+            await this.plugin.saveSettings();
+          })
+      );
+    new Setting(containerEl)
+      .setName("Cookie 刷新间隔（分钟）")
+      .setDesc("默认 720 分钟（12 小时），最少 30 分钟。")
+      .addText((text) =>
+        text
+          .setPlaceholder("720")
+          .setValue(
+            String(this.plugin.settings.wereadCookieRefreshIntervalMin || 720)
+          )
+          .onChange(async (value) => {
+            const minutes = Math.max(30, Math.round(Number(value) || 720));
+            this.plugin.settings.wereadCookieRefreshIntervalMin = minutes;
+            await this.plugin.saveSettings();
+          })
+      )
+      .addButton((button) =>
+        button.setButtonText("立即刷新").onClick(async () => {
+          const ok = await this.plugin.refreshWereadCookies();
+          new Notice(ok ? "微信读书 Cookie 已刷新且登录态有效" : "Cookie 刷新失败或登录态已失效，请重新扫码登录");
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("CookieCloud")
+      .setDesc("从 CookieCloud 服务器获取并解密微信读书 Cookie，供 V1 兜底 / 公众号 / Cookie 刷新使用。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(Boolean(this.plugin.settings.wereadCookieCloudEnabled))
+          .onChange(async (value) => {
+            this.plugin.settings.wereadCookieCloudEnabled = value;
+            await this.plugin.saveSettings();
+          })
+      );
+    new Setting(containerEl)
+      .setName("CookieCloud 服务器")
+      .setDesc("例如 https://ccc.youx.xxx（末尾可带子路径）。")
+      .addText((text) =>
+        text
+          .setPlaceholder("https://ccc.youx.xxx")
+          .setValue(this.plugin.settings.wereadCookieCloudServer || "")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadCookieCloudServer = value.trim();
+            await this.plugin.saveSettings();
+          })
+      );
+    new Setting(containerEl)
+      .setName("CookieCloud UUID / 密码")
+      .setDesc("用于解密 CookieCloud 数据；密码只保存在本设备插件设置里。")
+      .addText((text) =>
+        text
+          .setPlaceholder("UUID")
+          .setValue(this.plugin.settings.wereadCookieCloudUuid || "")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadCookieCloudUuid = value.trim();
+            await this.plugin.saveSettings();
+          })
+      )
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("密码")
+          .setValue(this.plugin.settings.wereadCookieCloudPassword || "")
+          .onChange(async (value) => {
+            this.plugin.settings.wereadCookieCloudPassword = value;
+            await this.plugin.saveSettings();
+          });
+      })
+      .addButton((button) =>
+        button.setButtonText("从 CookieCloud 导入").onClick(async () => {
+          await this.plugin.syncWereadCookiesFromCloud();
+        })
+      );
+    containerEl.createEl("p", {
+      cls: "setting-item-description",
+      text: "提示：公众号内容和 V1 接口兜底依赖微信读书网页 Cookie（先在 Weread 插件或本插件扫码登录）。API Key 失效会自动用这些 Cookie 换新 Key；V2 接口失败时会自动回退到 V1 网页接口。",
+    });
 
     new Setting(containerEl).setName("苹果图书同步").setHeading();
     containerEl.createEl("p", {

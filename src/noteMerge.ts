@@ -21,6 +21,7 @@ const GENERATED_KEYS = new Set([
   "author",
   "bookId",
   "source",
+  "wereadAccount",
   "status",
   "progress",
   "highlights",
