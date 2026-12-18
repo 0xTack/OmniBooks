@@ -1,3 +1,4 @@
+import { WEREAD_SKILL_VERSION } from "./wereadSync";
 import { App, TFile, normalizePath, requestUrl } from "obsidian";
 
 export interface QuoteItem {
@@ -198,7 +199,7 @@ export class QuoteResolver {
         },
         body: JSON.stringify({
           api_name: "/book/bestbookmarks",
-          skill_version: "1.0.3",
+          skill_version: WEREAD_SKILL_VERSION,
           bookId,
           chapterUid: 0,
         }),
@@ -227,7 +228,7 @@ export class QuoteResolver {
         },
         body: JSON.stringify({
           api_name: "/review/list",
-          skill_version: "1.0.3",
+          skill_version: WEREAD_SKILL_VERSION,
           bookId,
           reviewListType: 0,
           count: 5,

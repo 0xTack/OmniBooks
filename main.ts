@@ -19,7 +19,7 @@ import {
 } from "obsidian";
 import { BookReaderView, VIEW_TYPE_BOOK_READER } from "./src/bookReader";
 import { discoverAppleBooksDatabases, syncAppleBooksNative } from "./src/appleBooksSync";
-import { syncWeread, WEREAD_GATEWAY } from "./src/wereadSync";
+import { syncWeread, WEREAD_GATEWAY, WEREAD_SKILL_VERSION } from "./src/wereadSync";
 import { ReadingStatsModal } from "./src/stats";
 import { TimelineModal, computeTimeline } from "./src/timeline";
 import { QuoteResolver } from "./src/quoteResolver";
@@ -1985,8 +1985,22 @@ export default class AppleBooksShelfPlugin extends Plugin {
       if (report.failed.length > 0) {
         return { ok: false, message: report.failed[0].error };
       }
+      const warnings: string[] = [];
+      if (report.conflicts) {
+        warnings.push(
+          `有 ${report.conflicts} 处本地与同步内容冲突，两边都已保留，请检查`
+        );
+      }
+      if (report.fallbackMerged) {
+        warnings.push(
+          `${report.fallbackMerged} 篇没有上次同步基准，已保守合并，如出现重复段落请手动删一下`
+        );
+      }
+      if (report.truncatedReviews) {
+        warnings.push(`${report.truncatedReviews} 本书的想法没拉全，可稍后重新同步`);
+      }
       void this.cleanDuplicateNotes();
-      return { ok: true, message: "" };
+      return { ok: true, message: warnings.join("；") };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       await this.app.vault.adapter
@@ -2656,7 +2670,7 @@ export default class AppleBooksShelfPlugin extends Plugin {
           Authorization: `Bearer ${key}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ api_name: "/_list", skill_version: "1.0.3" }),
+        body: JSON.stringify({ api_name: "/_list", skill_version: WEREAD_SKILL_VERSION }),
         throw: false,
       });
       if (response.status === 401 || response.status === 403) return false;

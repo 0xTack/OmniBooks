@@ -1,10 +1,14 @@
 import { App, normalizePath, requestUrl } from "obsidian";
 import { mergeBookNote } from "./noteMerge";
 import { chooseBookNotePath } from "./bookPaths";
+import { fetchAllMineReviewPages, type ReviewPage } from "./wereadReviews";
 
 export const WEREAD_GATEWAY = "https://i.weread.qq.com/api/agent/gateway";
-const SKILL_VERSION = "1.0.3";
+export const WEREAD_SKILL_VERSION = "1.0.7";
+const SKILL_VERSION = WEREAD_SKILL_VERSION;
 const REQUEST_TIMEOUT = 12_000;
+/** getprogress 确认「暂无阅读时长」后，多久内不再重复请求 */
+const READING_TIME_EMPTY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface WereadSyncReport {
   books: number;
@@ -28,6 +32,10 @@ export interface WereadSyncReport {
   conflicts?: number;
   /** 保留未删的旧 Weread 插件模板笔记数量 */
   keptLegacy?: number;
+  /** 没有同步基准、只能保守合并的笔记数 */
+  fallbackMerged?: number;
+  /** 想法条数没拉全（接口返回总数多于实际拿到）的书数 */
+  truncatedReviews?: number;
 }
 
 export type WereadBackupMode = "off" | "sync" | "daily" | "changed";
@@ -57,6 +65,8 @@ interface WereadCacheEntry {
   bookId: string;
   file: string;
   markdown: string;
+  /** getprogress 确认暂无阅读时长的时间戳，用于避免每次同步重复请求 */
+  readingTimeEmptyAt?: number;
 }
 
 interface WereadCache {
@@ -67,6 +77,14 @@ interface WereadCache {
 class FatalGatewayError extends Error {}
 /** 鉴权失败（API Key 无效 / 过期），可尝试自动换新 Key 后重试 */
 class AuthGatewayError extends FatalGatewayError {}
+/** 接口繁忙 / 限流，可退避后重试 */
+class BusyGatewayError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
 
 interface WereadBookEntry {
@@ -162,7 +180,10 @@ async function callGateway(
   let attemptNo = 0;
 
   for (const gateway of gatewayCandidates(options.gateway)) {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    let attempt = 0;
+    let maxAttempts = 2;
+    while (attempt < maxAttempts) {
+      attempt += 1;
       attemptNo += 1;
       try {
         const response = await withTimeout(
@@ -187,8 +208,8 @@ async function callGateway(
         if (status === 401 || status === 403) {
           throw new AuthGatewayError("API Key 无效或已过期，请重新扫码或从 Weread 导入");
         }
-        if (status === 429 || status >= 500) {
-          throw new Error(`接口繁忙（HTTP ${status}）`);
+        if (status === 429 || status === 499 || status >= 500) {
+          throw new BusyGatewayError(`接口繁忙（HTTP ${status}）`, status);
         }
         if (status >= 400) {
           throw new FatalGatewayError(`接口拒绝请求（HTTP ${status}）`);
@@ -210,11 +231,17 @@ async function callGateway(
         const failure =
           error instanceof Error ? error : new Error(String(error));
         lastError = failure;
-        const retryable = !(failure instanceof FatalGatewayError);
-        const canRetry = retryable && attempt === 0;
-        if (!canRetry) break;
+        if (failure instanceof FatalGatewayError) break;
+        if (failure instanceof BusyGatewayError && failure.status === 499) {
+          maxAttempts = 3; // 限流多给一次退避重试
+        }
+        if (attempt >= maxAttempts) break;
         options.onRetry?.(attemptNo, failure.message);
-        await wait(700 * (attempt + 1));
+        const delay =
+          failure instanceof BusyGatewayError && failure.status === 499
+            ? 1500 * 2 ** (attempt - 1)
+            : 700 * attempt;
+        await wait(delay);
       }
     }
   }
@@ -557,48 +584,6 @@ export async function syncWeread(
     }
   };
 
-  /**
-   * 拉全一本书的「想法 / 点评」：先大页取一次，若接口标了 hasMore 就沿
-   * synckey 游标继续翻页，按 reviewId 去重，避免长书评书被截断。
-   */
-  const fetchAllMineReviews = async (bookId: string): Promise<WereadReview[]> => {
-    const all: WereadReview[] = [];
-    const seen = new Set<string>();
-    let synckey = 0;
-    let pageSize = 1000;
-    for (let page = 0; page < 40; page += 1) {
-      const result = (await callApi("/review/list/mine", {
-        bookid: bookId,
-        synckey,
-        count: pageSize,
-      })) as {
-        reviews?: WereadReview[];
-        hasMore?: number;
-        synckey?: number;
-        totalCount?: number;
-      };
-      const list = result.reviews ?? [];
-      for (const item of list) {
-        const review = item.review;
-        const key =
-          item.reviewId ||
-          review?.reviewId ||
-          `${review?.chapterUid ?? ""}:${review?.range ?? ""}:${review?.createTime ?? ""}:${(review?.content ?? review?.abstract ?? "").slice(0, 40)}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        all.push(item);
-      }
-      const totalCount = Number(result.totalCount ?? 0);
-      const nextSynckey = Number(result.synckey ?? 0);
-      if (result.hasMore !== 1) break;
-      if (!nextSynckey || nextSynckey === synckey) break;
-      synckey = nextSynckey;
-      pageSize = 200;
-      if (all.length >= totalCount && totalCount > 0) break;
-    }
-    return all;
-  };
-
   const cachePath = options.cachePath ?? "";
   const cache = await readCache(app, cachePath);
   const cacheById = new Map(
@@ -820,6 +805,8 @@ export async function syncWeread(
   const syncedPathByBookId = new Map<string, string>();
   const nextCacheEntries: WereadCacheEntry[] = [];
   let index = 0;
+  let progressFetches = 0;
+  let progressSkipped = 0;
   for (const entry of books) {
     index += 1;
     const title = entry.book?.title?.trim() || entry.bookId;
@@ -844,11 +831,24 @@ export async function syncWeread(
           chapters?: WereadChapter[];
         };
 
-        const reviewsResult = await fetchAllMineReviews(entry.bookId);
+        const reviewsResult = await fetchAllMineReviewPages<WereadReview>(
+          async (synckey, count) =>
+            (await callApi("/review/list/mine", {
+              bookid: entry.bookId,
+              synckey,
+              count,
+            })) as ReviewPage<WereadReview>
+        );
 
         chapters = marksResult.chapters ?? [];
         bookmarks = marksResult.updated ?? [];
-        reviews = reviewsResult;
+        reviews = reviewsResult.reviews;
+        if (reviewsResult.truncated) {
+          report.truncatedReviews = (report.truncatedReviews ?? 0) + 1;
+          log(
+            `reviews truncated: ${title} got ${reviewsResult.reviews.length} of total`
+          );
+        }
       }
 
       const reviewItems = reviews
@@ -908,6 +908,7 @@ export async function syncWeread(
 
       // 阅读时长：没有旧值，或最近阅读时间变了（说明这本书又有新阅读）时才查接口，
       // 避免每次同步对整架书逐一调用 getprogress 触发限流；接口没返回时保留旧值。
+      const cachedEntry = cacheById.get(entry.bookId);
       const existingMetaList = existingByBookId.get(entry.bookId) ?? [];
       const existingMeta =
         existingMetaList.find(
@@ -924,16 +925,34 @@ export async function syncWeread(
         (entry.noteCount ?? 0) > 0 ||
         (entry.reviewCount ?? 0) > 0;
       let readingTime = previousReadingTime;
-      if (
+      let readingTimeEmptyAt = cachedEntry?.readingTimeEmptyAt;
+      if (previousReadingTime) readingTimeEmptyAt = undefined;
+      const lastReadChanged =
+        (existingMeta?.lastRead ?? "") !== lastReadValue;
+      const emptyStillFresh =
+        !previousReadingTime &&
+        !lastReadChanged &&
+        Number(readingTimeEmptyAt ?? 0) > 0 &&
+        Date.now() - Number(readingTimeEmptyAt ?? 0) < READING_TIME_EMPTY_TTL_MS;
+      if (hasReadingSignal && !lastReadChanged && emptyStillFresh) {
+        progressSkipped += 1;
+      } else if (
         hasReadingSignal &&
-        (!previousReadingTime || (existingMeta?.lastRead ?? "") !== lastReadValue)
+        (!previousReadingTime || lastReadChanged)
       ) {
+        progressFetches += 1;
         try {
           const progress = (await callApi("/book/getprogress", {
             bookId: entry.bookId,
           })) as { book?: { readingTime?: number } };
           const latest = formatReadingTime(Number(progress.book?.readingTime ?? 0));
-          if (latest) readingTime = latest;
+          if (latest) {
+            readingTime = latest;
+            readingTimeEmptyAt = undefined;
+          } else {
+            readingTime = previousReadingTime;
+            readingTimeEmptyAt = Date.now();
+          }
         } catch {
           readingTime = previousReadingTime;
         }
@@ -953,6 +972,7 @@ export async function syncWeread(
         bookId: entry.bookId,
         file: filePath.slice(folder.length + 1),
         markdown,
+        ...(readingTimeEmptyAt ? { readingTimeEmptyAt } : {}),
       });
       const existing = app.vault.getAbstractFileByPath(filePath);
 
@@ -979,6 +999,9 @@ export async function syncWeread(
           if (merged.keptLocal > 0 || merged.conflicts > 0) {
             report.merged = (report.merged ?? 0) + 1;
             report.conflicts = (report.conflicts ?? 0) + merged.conflicts;
+            if (merged.fallback) {
+              report.fallbackMerged = (report.fallbackMerged ?? 0) + 1;
+            }
             log(
               `merged local edits: ${title} kept=${merged.keptLocal} conflicts=${merged.conflicts}${
                 merged.fallback ? " (no base, conservative)" : ""
@@ -1109,6 +1132,9 @@ export async function syncWeread(
     await pruneBackups(app, backupRoot, backupKeep, log);
   }
 
+  log(
+    `reading time: fetched=${progressFetches}, skippedCachedEmpty=${progressSkipped}`
+  );
   log(`done: written=${report.written}, unchanged=${report.unchanged}, failed=${report.failed.length}`);
   return report;
 }
