@@ -1955,6 +1955,17 @@ export default class AppleBooksShelfPlugin extends Plugin {
           onProgress: handlers?.onProgress,
           onBook: handlers?.onBook,
           onLog: log,
+          refreshKey: async () => {
+            const key = await this.refreshWereadApiKey();
+            if (key) {
+              new Notice("微信读书 API Key 已过期，已自动更新并继续同步", 5000);
+            }
+            return key;
+          },
+          onKeyRefreshed: async (key) => {
+            this.settings.wereadApiKey = key;
+            await this.saveSettings();
+          },
         }
       );
       log(`report: ${JSON.stringify(report)}`);
@@ -2695,6 +2706,76 @@ export default class AppleBooksShelfPlugin extends Plugin {
       new Notice(`导入失败：${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
+  }
+
+  /** 读取 OmniBooks 自己扫码登录窗口持久分区里的微信读书 Cookie */
+  private async readOwnWereadCookies(): Promise<Array<{ name: string; value: string }>> {
+    const nodeRequire = (window as unknown as { require?: (id: string) => unknown }).require;
+    if (Platform.isMobile || !nodeRequire) return [];
+    try {
+      const electron = nodeRequire("electron") as {
+        remote?: {
+          session?: {
+            fromPartition(partition: string): {
+              cookies: {
+                get(filter: { url: string }): Promise<Array<{ name: string; value: string }>>;
+              };
+            };
+          };
+        };
+      };
+      const sess = electron.remote?.session?.fromPartition(
+        "persist:omnibooks-weread-login"
+      );
+      if (!sess) return [];
+      return await sess.cookies.get({ url: "https://weread.qq.com" });
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * API Key 失效时重新弄一把：先试 Weread 插件里存的 key / Cookie，
+   * 再试 OmniBooks 自己扫码窗口留下的 Cookie。成功会写入设置。
+   */
+  private async refreshWereadApiKey(): Promise<string | null> {
+    const current = (this.settings.wereadApiKey ?? "").trim();
+    const candidateKeys: string[] = [];
+    const cookieSources: Array<Array<{ name?: string; value?: string }>> = [];
+
+    try {
+      const raw = await this.app.vault.adapter.read(
+        `${this.app.vault.configDir}/plugins/obsidian-weread-plugin/data.json`
+      );
+      const parsed = JSON.parse(raw) as {
+        wereadApiKey?: string;
+        cookies?: Array<{ name?: string; value?: string }>;
+      };
+      const saved = (parsed.wereadApiKey ?? "").trim();
+      if (saved && saved !== current) candidateKeys.push(saved);
+      if (Array.isArray(parsed.cookies) && parsed.cookies.length > 0) {
+        cookieSources.push(parsed.cookies);
+      }
+    } catch {
+      /* 没有安装 Weread 插件 */
+    }
+
+    const ownCookies = await this.readOwnWereadCookies();
+    if (ownCookies.length > 0) cookieSources.push(ownCookies);
+
+    for (const cookies of cookieSources) {
+      const key = await this.fetchWereadKeyFromCookies(cookies);
+      if (key && key !== current) candidateKeys.push(key);
+    }
+
+    for (const key of candidateKeys) {
+      if ((await this.checkWereadKey(key)) === true) {
+        this.settings.wereadApiKey = key;
+        await this.saveSettings();
+        return key;
+      }
+    }
+    return null;
   }
 
   private async syncWereadFromCommand(): Promise<void> {

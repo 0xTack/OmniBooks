@@ -44,6 +44,10 @@ export interface WereadSyncOptions {
   /** 已处理（写入 / 未变 / 缓存恢复）的书籍累计数量 */
   onBook?: (total: number) => void;
   onLog?: (line: string) => void;
+  /** API Key 失效时尝试重新获取（例如用 Weread 插件的 Cookie 换新 Key） */
+  refreshKey?: () => Promise<string | null>;
+  /** 拿到新 Key 后回调（用于保存设置） */
+  onKeyRefreshed?: (key: string) => void | Promise<void>;
 }
 
 interface WereadCacheEntry {
@@ -58,6 +62,8 @@ interface WereadCache {
 }
 
 class FatalGatewayError extends Error {}
+/** 鉴权失败（API Key 无效 / 过期），可尝试自动换新 Key 后重试 */
+class AuthGatewayError extends FatalGatewayError {}
 
 
 interface WereadBookEntry {
@@ -174,7 +180,7 @@ async function callGateway(
 
         const status = Number((response as { status?: number }).status ?? 200);
         if (status === 401 || status === 403) {
-          throw new FatalGatewayError("API Key 无效或已过期，请重新扫码获取");
+          throw new AuthGatewayError("API Key 无效或已过期，请重新扫码或从 Weread 导入");
         }
         if (status === 429 || status >= 500) {
           throw new Error(`接口繁忙（HTTP ${status}）`);
@@ -186,6 +192,9 @@ async function callGateway(
         const json = response.json as Record<string, unknown> | undefined;
         if (!json) throw new Error(`微信读书接口无返回：${apiName}`);
         const errcode = json.errcode as number | undefined;
+        if (errcode === -2013) {
+          throw new AuthGatewayError("API Key 无效或已过期，请重新扫码或从 Weread 导入");
+        }
         if (errcode && errcode !== 0) {
           throw new FatalGatewayError(
             `微信读书接口错误：${(json.errmsg as string) ?? errcode}`
@@ -510,6 +519,39 @@ export async function syncWeread(
     },
   };
 
+  // API Key 失效时自动换新 Key 并重试；最多换 2 次，避免死循环
+  let activeKey = apiKey;
+  let refreshAttempts = 0;
+  const callApi = async (
+    apiName: string,
+    params: Record<string, unknown>
+  ): Promise<Record<string, unknown>> => {
+    try {
+      return await callGateway(activeKey, apiName, params, gatewayOptions);
+    } catch (error) {
+      if (
+        error instanceof AuthGatewayError &&
+        options.refreshKey &&
+        refreshAttempts < 2
+      ) {
+        refreshAttempts += 1;
+        let fresh: string | null = null;
+        try {
+          fresh = await options.refreshKey();
+        } catch {
+          fresh = null;
+        }
+        if (fresh && fresh !== activeKey) {
+          activeKey = fresh;
+          await options.onKeyRefreshed?.(fresh);
+          log(`api key refreshed (attempt ${refreshAttempts})`);
+          return await callGateway(activeKey, apiName, params, gatewayOptions);
+        }
+      }
+      throw error;
+    }
+  };
+
   const cachePath = options.cachePath ?? "";
   const cache = await readCache(app, cachePath);
   const cacheById = new Map(
@@ -586,12 +628,7 @@ export async function syncWeread(
     for (let page = 0; page < 20; page++) {
       const params: Record<string, unknown> = { count: 200 };
       if (lastSort !== undefined) params.lastSort = lastSort;
-      const result = (await callGateway(
-        apiKey,
-        "/user/notebooks",
-        params,
-        gatewayOptions
-      )) as {
+      const result = (await callApi("/user/notebooks", params)) as {
         books?: WereadBookEntry[];
         hasMore?: number;
       };
@@ -604,6 +641,8 @@ export async function syncWeread(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log(`notebooks failed: ${message}`);
+    // Key 失效且自动换 Key 失败：直接报鉴权错误，不要假装离线成功
+    if (error instanceof AuthGatewayError) throw error;
     // 兜底：接口不可用时用上次快照，至少保证书架不空、笔记不丢
     if (cache && cache.entries.length > 0) {
       await ensureFolder(app, folder);
@@ -634,12 +673,7 @@ export async function syncWeread(
   }> = [];
   let shelfOk = true;
   try {
-    const shelf = (await callGateway(
-      apiKey,
-      "/shelf/sync",
-      { synckey: 0 },
-      gatewayOptions
-    )) as {
+    const shelf = (await callApi("/shelf/sync", { synckey: 0 })) as {
       books?: Array<{
         bookId: string;
         title?: string;
@@ -746,29 +780,19 @@ export async function syncWeread(
       let reviews: WereadReview[] = [];
 
       if (hasNotes) {
-        const marksResult = (await callGateway(
-          apiKey,
-          "/book/bookmarklist",
-          {
-            bookId: entry.bookId,
-            synckey: 0,
-          },
-          gatewayOptions
-        )) as {
+        const marksResult = (await callApi("/book/bookmarklist", {
+          bookId: entry.bookId,
+          synckey: 0,
+        })) as {
           updated?: WereadBookmark[];
           chapters?: WereadChapter[];
         };
 
-        const reviewsResult = (await callGateway(
-          apiKey,
-          "/review/list/mine",
-          {
-            bookid: entry.bookId,
-            synckey: 0,
-            count: 200,
-          },
-          gatewayOptions
-        )) as { reviews?: WereadReview[] };
+        const reviewsResult = (await callApi("/review/list/mine", {
+          bookid: entry.bookId,
+          synckey: 0,
+          count: 200,
+        })) as { reviews?: WereadReview[] };
 
         chapters = marksResult.chapters ?? [];
         bookmarks = marksResult.updated ?? [];
@@ -834,14 +858,9 @@ export async function syncWeread(
         existingByBookId.get(entry.bookId)?.find((item) => item.readingTime)?.readingTime ?? "";
       if (!readingTime) {
         try {
-          const progress = (await callGateway(
-            apiKey,
-            "/book/getprogress",
-            {
-              bookId: entry.bookId,
-            },
-            gatewayOptions
-          )) as { book?: { readingTime?: number } };
+          const progress = (await callApi("/book/getprogress", {
+            bookId: entry.bookId,
+          })) as { book?: { readingTime?: number } };
           readingTime = formatReadingTime(Number(progress.book?.readingTime ?? 0));
         } catch {
           readingTime = "";
