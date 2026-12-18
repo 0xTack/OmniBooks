@@ -92,6 +92,22 @@ export interface WereadSyncOptions {
   whitelist?: string;
   /** 账号名，写入 frontmatter wereadAccount */
   accountName?: string;
+  /** V1 兜底返回登录失效时，尝试刷新 Cookie 后重试一次 */
+  refreshCookies?: () => Promise<boolean>;
+}
+
+interface WereadCacheInfo {
+  publisher?: string;
+  isbn?: string;
+  publishDate?: string;
+  rating?: number;
+  ratingCount?: number;
+  link?: string;
+  readingDays?: number;
+  startedRead?: string;
+  finishedRead?: string;
+  /** 最近一次补全元数据的时间戳 */
+  metaAt?: number;
 }
 
 interface WereadCacheEntry {
@@ -100,6 +116,8 @@ interface WereadCacheEntry {
   markdown: string;
   /** getprogress 确认暂无阅读时长的时间戳，用于避免每次同步重复请求 */
   readingTimeEmptyAt?: number;
+  /** 通过 /book/info 与 /book/readinfo 补全的额外信息 */
+  info?: WereadCacheInfo;
 }
 
 interface WereadCache {
@@ -131,9 +149,16 @@ interface WereadBookEntry {
   book?: {
     title?: string;
     author?: string;
+    translator?: string;
     cover?: string;
     categories?: Array<{ title?: string }>;
     publisher?: string;
+    isbn?: string;
+    publishTime?: string | number;
+    newRating?: number;
+    newRatingCount?: number;
+    readerLink?: string;
+    deepLink?: string;
     type?: number;
   };
 }
@@ -162,6 +187,7 @@ interface WereadReview {
     chapterUid?: number;
     chapterIdx?: number;
     chapterName?: string;
+    chapterTitle?: string;
     range?: string;
     createTime?: number;
   };
@@ -175,6 +201,7 @@ interface RenderedItem {
   text: string;
   note: string;
   range: string;
+  chapterName?: string;
 }
 
 function wait(ms: number): Promise<void> {
@@ -353,11 +380,24 @@ function formatReadingTime(seconds: number): string {
   return `${minutes}分钟`;
 }
 
+interface RenderBookMeta {
+  publisher?: string;
+  isbn?: string;
+  publishDate?: string;
+  rating?: number;
+  ratingCount?: number;
+  link?: string;
+  readingDays?: number;
+  startedRead?: string;
+  finishedRead?: string;
+}
+
 interface RenderBookOptions {
   accountName?: string;
   theme?: "default" | "quote";
   popular?: Array<{ text: string; count?: number }>;
   template?: string;
+  meta?: RenderBookMeta;
 }
 
 function renderBook(
@@ -405,6 +445,24 @@ function renderBook(
   lines.push("---");
   lines.push(`title: ${yaml(title)}`);
   if (author) lines.push(`author: ${yaml(author)}`);
+  const translator = entry.book?.translator?.trim() || "";
+  if (translator) lines.push(`translator: ${yaml(translator)}`);
+  const meta = options.meta ?? {};
+  if (meta.publisher) lines.push(`publisher: ${yaml(meta.publisher)}`);
+  if (meta.isbn) lines.push(`isbn: ${yaml(meta.isbn)}`);
+  if (meta.publishDate) lines.push(`publishDate: ${yaml(meta.publishDate)}`);
+  if (meta.rating && meta.rating > 0) {
+    lines.push(`wereadRating: ${meta.rating}`);
+  }
+  if (meta.ratingCount && meta.ratingCount > 0) {
+    lines.push(`wereadRatingCount: ${meta.ratingCount}`);
+  }
+  if (meta.link) lines.push(`wereadLink: ${yaml(meta.link)}`);
+  if (meta.readingDays && meta.readingDays > 0) {
+    lines.push(`readingDays: ${meta.readingDays}`);
+  }
+  if (meta.startedRead) lines.push(`startedRead: ${yaml(meta.startedRead)}`);
+  if (meta.finishedRead) lines.push(`finishedRead: ${yaml(meta.finishedRead)}`);
   lines.push(`bookId: ${yaml(bookId)}`);
   lines.push(`source: "weread"`);
   if (options.accountName) lines.push(`wereadAccount: ${yaml(options.accountName)}`);
@@ -426,7 +484,10 @@ function renderBook(
 
   for (const [chapterUid, chapterItems] of ordered) {
     chapterItems.sort((a, b) => a.rangeStart - b.rangeStart);
-    const heading = chapterTitle.get(chapterUid) || chapterItems[0]?.range || "未分章";
+    const heading =
+      chapterTitle.get(chapterUid) ||
+      chapterItems[0]?.chapterName ||
+      (chapterUid === 0 ? "整本书评" : chapterItems[0]?.range || "未分章");
     lines.push(`## ${heading}`);
     lines.push("");
 
@@ -666,39 +727,54 @@ export async function syncWeread(
       return [];
     }
   };
+  const callV1 = async (
+    apiName: string,
+    params: Record<string, unknown>
+  ): Promise<Record<string, unknown> | null> => {
+    let cookies = await loadV1Cookies();
+    if (cookies.length === 0) return null;
+    const attempt = async (): Promise<Record<string, unknown> | null> => {
+      try {
+        return await callWereadV1(cookies, apiName, params, async (req) => {
+          const response = await requestUrl({
+            url: req.url,
+            method: req.method,
+            headers: req.headers,
+            body: req.body,
+            throw: req.throw ?? false,
+          });
+          return { status: response.status, json: response.json as unknown };
+        });
+      } catch {
+        return null;
+      }
+    };
+    let v1 = await attempt();
+    if (!v1 && options.refreshCookies) {
+      try {
+        if (await options.refreshCookies()) {
+          cookies = await loadV1Cookies();
+          if (cookies.length > 0) v1 = await attempt();
+        }
+      } catch {
+        /* 刷新失败则返回 null */
+      }
+    }
+    if (v1) {
+      report.v1Fallbacks = (report.v1Fallbacks ?? 0) + 1;
+      log(`v1 fallback: ${apiName}`);
+    }
+    return v1;
+  };
+
   const callApi = async (
     apiName: string,
     params: Record<string, unknown>,
     forceV1 = false
   ): Promise<Record<string, unknown>> => {
     if (forceV1) {
-      const cookies = await loadV1Cookies();
-      if (cookies.length > 0) {
-        try {
-          const v1 = await callWereadV1(
-            cookies,
-            apiName,
-            params,
-            async (req) => {
-              const response = await requestUrl({
-                url: req.url,
-                method: req.method,
-                headers: req.headers,
-                body: req.body,
-                throw: req.throw ?? false,
-              });
-              return { status: response.status, json: response.json as unknown };
-            }
-          );
-          if (v1) {
-            report.v1Fallbacks = (report.v1Fallbacks ?? 0) + 1;
-            log(`v1 forced: ${apiName}`);
-            return v1;
-          }
-        } catch {
-          /* V1 失败后仍尝试 V2 */
-        }
-      }
+      const forced = await callV1(apiName, params);
+      if (forced) return forced;
     }
     try {
       return await callGateway(activeKey, apiName, params, gatewayOptions);
@@ -728,33 +804,8 @@ export async function syncWeread(
         }
       }
 
-      const cookies = await loadV1Cookies();
-      if (cookies.length > 0) {
-        try {
-          const v1 = await callWereadV1(
-            cookies,
-            apiName,
-            params,
-            async (req) => {
-              const response = await requestUrl({
-                url: req.url,
-                method: req.method,
-                headers: req.headers,
-                body: req.body,
-                throw: req.throw ?? false,
-              });
-              return { status: response.status, json: response.json as unknown };
-            }
-          );
-          if (v1) {
-            report.v1Fallbacks = (report.v1Fallbacks ?? 0) + 1;
-            log(`v1 fallback: ${apiName}`);
-            return v1;
-          }
-        } catch {
-          /* V1 也不可用则保留 V2 错误 */
-        }
-      }
+      const v1 = await callV1(apiName, params);
+      if (v1) return v1;
       throw finalError;
     }
   };
@@ -874,6 +925,8 @@ export async function syncWeread(
     title?: string;
     author?: string;
     cover?: string;
+    deepLink?: string;
+    readerLink?: string;
     finishReading?: number;
     readUpdateTime?: number;
     updateTime?: number;
@@ -886,6 +939,8 @@ export async function syncWeread(
         title?: string;
         author?: string;
         cover?: string;
+        deepLink?: string;
+        readerLink?: string;
         finishReading?: number;
         readUpdateTime?: number;
         updateTime?: number;
@@ -895,6 +950,8 @@ export async function syncWeread(
         title?: string;
         author?: string;
         cover?: string;
+        deepLink?: string;
+        readerLink?: string;
         finishReading?: number;
         readUpdateTime?: number;
         updateTime?: number;
@@ -934,6 +991,8 @@ export async function syncWeread(
               title: shelfBook.title,
               author: shelfBook.author,
               cover: shelfBook.cover,
+              deepLink: shelfBook.deepLink,
+              readerLink: shelfBook.readerLink,
             },
           } satisfies WereadBookEntry;
         })
@@ -967,7 +1026,7 @@ export async function syncWeread(
   // 用 bookId 匹配已有笔记，避免因为书名变化产生重复文件
   const existingByBookId = new Map<
     string,
-    Array<{ path: string; generated: boolean; readingTime: string; lastRead: string }>
+    Array<{ path: string; generated: boolean; readingTime: string; lastRead: string; highlights: number }>
   >();
   for (const file of app.vault.getMarkdownFiles()) {
     if (!file.path.startsWith(`${folder}/`)) continue;
@@ -980,8 +1039,9 @@ export async function syncWeread(
       /^doc_type:\s*"?weread-/m.test(frontmatter);
     const readingTime = /^readingTime:\s*"?([^"\n]+)"?/m.exec(frontmatter)?.[1]?.trim() ?? "";
     const lastRead = /^lastRead:\s*"?([^"\n]+)"?/m.exec(frontmatter)?.[1]?.trim() ?? "";
+    const highlights = Number(/^highlights:\s*(\d+)/m.exec(frontmatter)?.[1] ?? 0);
     const list = existingByBookId.get(bookId) ?? [];
-    list.push({ path: file.path, generated, readingTime, lastRead });
+    list.push({ path: file.path, generated, readingTime, lastRead, highlights });
     existingByBookId.set(bookId, list);
   }
   // 已有路径归属：同名书不能写到别人的文件里
@@ -1090,21 +1150,29 @@ export async function syncWeread(
 
       for (const review of reviewItems) {
         const abstract = (review.abstract ?? "").trim();
-        if (!abstract) continue;
+        const content = (review.content ?? "").trim();
+        if (!abstract && !content) continue;
         const chapterUid = Number(review.chapterUid ?? 0);
-        if (!chapterUid) continue;
         const range = review.range ?? "";
-        const key = `${chapterUid}:${range}`;
+        const key = abstract
+          ? `${chapterUid}:${range}`
+          : `${chapterUid}:${range}:${review.createTime ?? ""}:${content.slice(0, 24)}`;
         if (seen.has(key)) continue;
         seen.add(key);
         items.push({
           chapterUid,
-          chapterIdx: Number(review.chapterIdx ?? chapterIdxByUid.get(chapterUid) ?? 0),
+          chapterIdx: Number(
+            review.chapterIdx ??
+              chapterIdxByUid.get(chapterUid) ??
+              (chapterUid ? 0 : 999)
+          ),
           rangeStart: parseRange(range).start,
           time: Number(review.createTime ?? 0),
           text: abstract,
-          note: (review.content ?? "").trim(),
+          note: content,
           range,
+          chapterName:
+            (review.chapterName ?? review.chapterTitle ?? "").trim() || undefined,
         });
       }
 
@@ -1129,8 +1197,8 @@ export async function syncWeread(
         });
       }
 
-      // 阅读时长：没有旧值，或最近阅读时间变了（说明这本书又有新阅读）时才查接口，
-      // 避免每次同步对整架书逐一调用 getprogress 触发限流；接口没返回时保留旧值。
+      // 阅读时长 / 额外信息：有笔记的书补全 /book/info 与 /book/readinfo，
+      // 结果写入缓存，之后只有最近阅读变化时才重新拉取，避免频繁打接口。
       const cachedEntry = cacheById.get(entry.bookId);
       const existingMetaList = existingByBookId.get(entry.bookId) ?? [];
       const existingMeta =
@@ -1147,22 +1215,93 @@ export async function syncWeread(
         Number(entry.readingProgress ?? 0) > 0 ||
         (entry.noteCount ?? 0) > 0 ||
         (entry.reviewCount ?? 0) > 0;
-      let readingTime = previousReadingTime;
-      let readingTimeEmptyAt = cachedEntry?.readingTimeEmptyAt;
-      if (previousReadingTime) readingTimeEmptyAt = undefined;
       const lastReadChanged =
         (existingMeta?.lastRead ?? "") !== lastReadValue;
+
+      const hasExistingNotes = existingMetaList.some((item) => item.highlights > 0);
+      const richBook = hasNotes || hasExistingNotes;
+      const cachedInfo = cachedEntry?.info ? { ...cachedEntry.info } : {};
+      let readingTimeFromReadInfo = "";
+      if (richBook && (!cachedInfo.metaAt || lastReadChanged)) {
+        cachedInfo.metaAt = Date.now();
+        try {
+          const readInfo = (await callApi(
+            "/book/readinfo",
+            { bookId: entry.bookId },
+            isArticle
+          )) as {
+            readingTime?: number;
+            readingBookDate?: number;
+            finishedDate?: number;
+            totalReadDay?: number;
+            readDetail?: { totalReadDay?: number };
+          };
+          if (Number(readInfo.readingTime ?? 0) > 0) {
+            readingTimeFromReadInfo = formatReadingTime(Number(readInfo.readingTime));
+          }
+          const days = Number(
+            readInfo.totalReadDay ?? readInfo.readDetail?.totalReadDay ?? 0
+          );
+          if (days > 0) cachedInfo.readingDays = days;
+          if (Number(readInfo.readingBookDate ?? 0) > 0) {
+            cachedInfo.startedRead = formatMinuteTime(
+              Number(readInfo.readingBookDate)
+            ).slice(0, 10);
+          }
+          if (Number(readInfo.finishedDate ?? 0) > 0) {
+            cachedInfo.finishedRead = formatMinuteTime(
+              Number(readInfo.finishedDate)
+            ).slice(0, 10);
+          }
+        } catch {
+          /* 读不到阅读明细时继续用 progress */
+        }
+        try {
+          const info = (await callApi(
+            "/book/info",
+            { bookId: entry.bookId },
+            isArticle
+          )) as {
+            publisher?: string;
+            isbn?: string;
+            publishTime?: string | number;
+            newRating?: number;
+            newRatingCount?: number;
+            readerLink?: string;
+            deepLink?: string;
+          };
+          if (info.publisher?.trim()) cachedInfo.publisher = info.publisher.trim();
+          if (info.isbn?.trim()) cachedInfo.isbn = info.isbn.trim();
+          const pubRaw = info.publishTime;
+          const pubDate =
+            typeof pubRaw === "number" && pubRaw > 0
+              ? formatMinuteTime(pubRaw).slice(0, 10)
+              : String(pubRaw ?? "").trim();
+          if (pubDate) cachedInfo.publishDate = pubDate;
+          if (Number(info.newRating ?? 0) > 0) cachedInfo.rating = Number(info.newRating);
+          if (Number(info.newRatingCount ?? 0) > 0) {
+            cachedInfo.ratingCount = Number(info.newRatingCount);
+          }
+          const link = info.readerLink?.trim() || info.deepLink?.trim();
+          if (link) cachedInfo.link = link;
+        } catch {
+          /* 元数据失败忽略 */
+        }
+      }
+
+      let readingTime = readingTimeFromReadInfo || previousReadingTime;
+      let readingTimeEmptyAt = cachedEntry?.readingTimeEmptyAt;
+      if (readingTime) readingTimeEmptyAt = undefined;
       const emptyStillFresh =
-        !previousReadingTime &&
+        !readingTime &&
         !lastReadChanged &&
         Number(readingTimeEmptyAt ?? 0) > 0 &&
         Date.now() - Number(readingTimeEmptyAt ?? 0) < READING_TIME_EMPTY_TTL_MS;
-      if (hasReadingSignal && !lastReadChanged && emptyStillFresh) {
+      if (readingTimeFromReadInfo) {
+        /* 已从 /book/readinfo 拿到最新值，不再请求 getprogress */
+      } else if (hasReadingSignal && !lastReadChanged && emptyStillFresh) {
         progressSkipped += 1;
-      } else if (
-        hasReadingSignal &&
-        (!previousReadingTime || lastReadChanged)
-      ) {
+      } else if (hasReadingSignal && (!readingTime || lastReadChanged)) {
         progressFetches += 1;
         try {
           const progress = (await callApi(
@@ -1183,8 +1322,14 @@ export async function syncWeread(
         }
       }
 
+      const rawRating = Number(entry.book?.newRating ?? 0);
+      const publishRaw = entry.book?.publishTime;
+      const publishDate =
+        typeof publishRaw === "number" && publishRaw > 0
+          ? formatMinuteTime(publishRaw).slice(0, 10)
+          : String(publishRaw ?? "").trim();
       let popular: Array<{ text: string; count?: number }> = [];
-      if (options.popularHighlights && hasNotes) {
+      if (options.popularHighlights && richBook) {
         try {
           const pop = (await callApi("/book/bestbookmarks", {
             bookId: entry.bookId,
@@ -1208,6 +1353,32 @@ export async function syncWeread(
         theme: options.theme,
         popular,
         template: options.template,
+        meta: {
+          publisher:
+            cachedInfo.publisher || entry.book?.publisher?.trim() || undefined,
+          isbn: cachedInfo.isbn || entry.book?.isbn?.trim() || undefined,
+          publishDate: cachedInfo.publishDate || publishDate || undefined,
+          rating:
+            cachedInfo.rating && cachedInfo.rating > 0
+              ? cachedInfo.rating
+              : Number.isFinite(rawRating) && rawRating > 0
+                ? rawRating
+                : undefined,
+          ratingCount:
+            cachedInfo.ratingCount && cachedInfo.ratingCount > 0
+              ? cachedInfo.ratingCount
+              : Number(entry.book?.newRatingCount ?? 0) > 0
+                ? Number(entry.book?.newRatingCount)
+                : undefined,
+          link:
+            cachedInfo.link ||
+            entry.book?.readerLink?.trim() ||
+            entry.book?.deepLink?.trim() ||
+            undefined,
+          readingDays: cachedInfo.readingDays,
+          startedRead: cachedInfo.startedRead,
+          finishedRead: cachedInfo.finishedRead,
+        },
       });
       const filePath = chooseBookNotePath({
         folder: noteFolder,
@@ -1223,6 +1394,7 @@ export async function syncWeread(
         file: filePath.slice(folder.length + 1),
         markdown,
         ...(readingTimeEmptyAt ? { readingTimeEmptyAt } : {}),
+        ...(cachedInfo.metaAt ? { info: cachedInfo } : {}),
       });
       const existing = app.vault.getAbstractFileByPath(filePath);
 

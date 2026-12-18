@@ -19,6 +19,7 @@ export interface MergeResult {
 const GENERATED_KEYS = new Set([
   "title",
   "author",
+  "translator",
   "bookId",
   "source",
   "wereadAccount",
@@ -28,6 +29,15 @@ const GENERATED_KEYS = new Set([
   "lastRead",
   "readingTime",
   "cover",
+  "publisher",
+  "isbn",
+  "publishDate",
+  "wereadRating",
+  "wereadRatingCount",
+  "wereadLink",
+  "readingDays",
+  "startedRead",
+  "finishedRead",
   "cssclasses",
   "tags",
 ]);

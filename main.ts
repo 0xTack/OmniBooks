@@ -2078,6 +2078,7 @@ export default class AppleBooksShelfPlugin extends Plugin {
               await this.saveSettings();
             },
             getCookies: () => this.collectWereadCookiesFor(account),
+            refreshCookies: () => this.refreshWereadCookies(account),
             popularHighlights: this.settings.wereadPopularHighlights,
             template: this.settings.wereadNoteTemplate,
             theme: this.settings.wereadTheme,
@@ -2994,23 +2995,40 @@ export default class AppleBooksShelfPlugin extends Plugin {
     return [...byName.values()];
   }
 
-  /** 把刷新的 Cookie 写回来源：Weread 插件 data.json 与自己的分区 */
+  /**
+   * 把刷新的 Cookie 写回来源，按账号隔离：
+   * - Weread 插件只接受默认账号，或插件 Key 与当前账号一致的账号；
+   * - OmniBooks 自己的扫码分区只接受 cookieAccountId 指向的账号。
+   */
   private async storeWereadCookies(
-    cookies: Array<{ name?: string; value?: string }>
+    cookies: Array<{ name?: string; value?: string }>,
+    targetAccount?: WereadAccount
   ): Promise<void> {
     const valid = cookies.filter(
       (cookie): cookie is { name: string; value: string } =>
         Boolean(cookie?.name) && typeof cookie?.value === "string" && cookie.value !== ""
     );
     if (valid.length === 0) return;
-    await this.writeOwnWereadCookies(valid);
+    const active = targetAccount ?? this.activeWereadAccount();
+    const cookieAccountId = this.settings.wereadCookieAccountId || "default";
+    if (cookieAccountId === active.id) {
+      await this.writeOwnWereadCookies(valid);
+    }
     const pluginPath = `${this.app.vault.configDir}/plugins/obsidian-weread-plugin/data.json`;
     try {
       const raw = await this.app.vault.adapter.read(pluginPath);
       const parsed = JSON.parse(raw) as {
+        wereadApiKey?: string;
         cookies?: Array<{ name?: string; value?: string }>;
         [key: string]: unknown;
       };
+      const pluginKey = (parsed.wereadApiKey ?? "").trim();
+      const sameAccount =
+        active.id === "default" ||
+        !pluginKey ||
+        !active.apiKey ||
+        pluginKey === active.apiKey;
+      if (!sameAccount) return;
       const existing = Array.isArray(parsed.cookies) ? parsed.cookies : [];
       const byName = new Map(existing.map((cookie) => [cookie.name ?? "", cookie]));
       for (const cookie of valid) {
@@ -3051,8 +3069,8 @@ export default class AppleBooksShelfPlugin extends Plugin {
    * 刷新网页版 Cookie：带现有 Cookie 请求 HEAD，合并 set-cookie，再验证登录态。
    * 返回是否有效（不发 Notice，调用方决定提示）。
    */
-  async refreshWereadCookies(): Promise<boolean> {
-    const account = this.activeWereadAccount();
+  async refreshWereadCookies(targetAccount?: WereadAccount): Promise<boolean> {
+    const account = targetAccount ?? this.activeWereadAccount();
     const cookies = await this.collectWereadCookiesFor(account);
     if (cookies.length === 0) return false;
     try {
@@ -3068,7 +3086,7 @@ export default class AppleBooksShelfPlugin extends Plugin {
       const pairs = this.extractSetCookiePairs(
         response.headers?.["set-cookie"] ?? response.headers?.["Set-Cookie"]
       );
-      if (pairs.length > 0) await this.storeWereadCookies(pairs);
+      if (pairs.length > 0) await this.storeWereadCookies(pairs, account);
       const latest = await this.collectWereadCookiesFor(account);
       const check = await requestUrl({
         url: "https://weread.qq.com/api/user/notebook",
@@ -3165,9 +3183,9 @@ export default class AppleBooksShelfPlugin extends Plugin {
         if (notify) new Notice("CookieCloud 里没有微信读书 Cookie");
         return false;
       }
-      await this.storeWereadCookies(wereadCookies);
       this.settings.wereadCookieAccountId =
         this.settings.wereadActiveAccountId || "default";
+      await this.storeWereadCookies(wereadCookies, this.activeWereadAccount());
       await this.saveSettings();
       if (notify) new Notice(`已从 CookieCloud 导入 ${wereadCookies.length} 个微信读书 Cookie`);
       return true;
@@ -3191,6 +3209,13 @@ export default class AppleBooksShelfPlugin extends Plugin {
     const candidateKeys: string[] = [];
     const cookieSources: Array<Array<{ name?: string; value?: string }>> = [];
 
+    // 先尝试刷新一次 Cookie（HEAD + set-cookie），提高后续换 Key 成功率
+    try {
+      await this.refreshWereadCookies(target);
+    } catch {
+      /* 刷新失败不影响继续尝试已有 Cookie */
+    }
+
     const pluginData = await this.readWereadPluginData();
     if (pluginData) {
       const pluginKey = (pluginData.wereadApiKey ?? "").trim();
@@ -3213,6 +3238,22 @@ export default class AppleBooksShelfPlugin extends Plugin {
       if (key && key !== current) candidateKeys.push(key);
     }
 
+    // 本机 Cookie 都换不到 Key 时，若配置了 CookieCloud 就拉一份再试
+    if (candidateKeys.length === 0 && this.settings.wereadCookieCloudEnabled) {
+      try {
+        if (await this.syncWereadCookiesFromCloud(false)) {
+          await this.refreshWereadCookies(target);
+          const freshCookies = await this.collectWereadCookiesFor(target);
+          if (freshCookies.length > 0) {
+            const key = await this.fetchWereadKeyFromCookies(freshCookies);
+            if (key && key !== current) candidateKeys.push(key);
+          }
+        }
+      } catch {
+        /* CookieCloud 失败则继续用现有候选 */
+      }
+    }
+
     for (const key of candidateKeys) {
       if ((await this.checkWereadKey(key)) === true) {
         target.apiKey = key;
@@ -3224,6 +3265,41 @@ export default class AppleBooksShelfPlugin extends Plugin {
       }
     }
     return null;
+  }
+
+  /** 登录状态自检：返回 API Key 与网页 Cookie 当前是否有效 */
+  async checkWereadLoginState(): Promise<{
+    keyValid: boolean | null;
+    cookieCount: number;
+    cookieValid: boolean;
+  }> {
+    const account = this.activeWereadAccount();
+    const key = (account.apiKey || this.settings.wereadApiKey || "").trim();
+    const keyValid = key ? await this.checkWereadKey(key) : null;
+    const cookies = await this.collectWereadCookiesFor(account);
+    let cookieValid = false;
+    if (cookies.length > 0) {
+      try {
+        const res = await requestUrl({
+          url: "https://weread.qq.com/api/user/notebook",
+          method: "GET",
+          headers: {
+            Cookie: buildWereadCookieHeader(cookies),
+            "User-Agent": "Mozilla/5.0",
+            Accept: "application/json",
+          },
+          throw: false,
+        });
+        const json = res.json as { books?: unknown; errCode?: number; errcode?: number } | undefined;
+        cookieValid =
+          res.status < 400 &&
+          Number(json?.errCode ?? json?.errcode ?? 0) === 0 &&
+          Array.isArray(json?.books);
+      } catch {
+        cookieValid = false;
+      }
+    }
+    return { keyValid, cookieCount: cookies.length, cookieValid };
   }
 
   private async syncWereadFromCommand(): Promise<void> {
@@ -8270,6 +8346,28 @@ class AppleBooksShelfSettingTab extends PluginSettingTab {
         button.setButtonText("扫码获取").onClick(async () => {
           await this.plugin.startWereadQrLogin();
           this.display();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("检查登录状态")
+      .setDesc("检查当前账号的 API Key 与网页 Cookie 是否有效。Key 失效会自动尝试用 Cookie 换新；V2 失败会自动回退 V1；Cookie 失效可定时刷新或从 CookieCloud 导入。")
+      .addButton((button) =>
+        button.setButtonText("检查").onClick(async () => {
+          const state = await this.plugin.checkWereadLoginState();
+          const keyText =
+            state.keyValid === null
+              ? "未配置"
+              : state.keyValid
+                ? "有效"
+                : "无效或过期";
+          const cookieText =
+            state.cookieCount === 0
+              ? "无 Cookie"
+              : state.cookieValid
+                ? `有效（${state.cookieCount} 个）`
+                : `已过期（${state.cookieCount} 个）`;
+          new Notice(`API Key：${keyText}；网页 Cookie：${cookieText}`, 8000);
         })
       );
 
