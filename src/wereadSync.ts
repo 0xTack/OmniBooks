@@ -1,4 +1,5 @@
 import { App, normalizePath, requestUrl } from "obsidian";
+import { mergeBookNote } from "./noteMerge";
 
 export const WEREAD_GATEWAY = "https://i.weread.qq.com/api/agent/gateway";
 const SKILL_VERSION = "1.0.3";
@@ -20,6 +21,10 @@ export interface WereadSyncReport {
   backedUp?: number;
   /** 备份根目录（有备份时才有） */
   backupDir?: string;
+  /** 保留了本地修改（合并写入）的笔记数 */
+  merged?: number;
+  /** 与本地修改冲突、两边都保留的段落数 */
+  conflicts?: number;
 }
 
 export type WereadBackupMode = "off" | "sync" | "daily" | "changed";
@@ -856,15 +861,32 @@ export async function syncWeread(
 
       if (existing) {
         let old = "";
+        let readOk = true;
         try {
           old = await app.vault.read(existing as never);
         } catch {
-          old = ""; // 文件被外部动过 / 索引过期，按「需要重写」处理
+          readOk = false; // 文件被外部动过 / 索引过期，按「需要重写」处理
         }
-        if (old === markdown) {
-          report.unchanged += 1;
-          options.onBook?.(report.written + report.unchanged + (report.restored ?? 0));
-          continue;
+        let nextText = markdown;
+        if (readOk) {
+          // 本地改过的内容不整篇覆盖：按上次生成的版本做三方合并
+          const baseMarkdown = cacheById.get(entry.bookId)?.markdown ?? null;
+          const merged = mergeBookNote({ base: baseMarkdown, local: old, remote: markdown });
+          if (!merged.changed) {
+            report.unchanged += 1;
+            options.onBook?.(report.written + report.unchanged + (report.restored ?? 0));
+            continue;
+          }
+          nextText = merged.text;
+          if (merged.keptLocal > 0 || merged.conflicts > 0) {
+            report.merged = (report.merged ?? 0) + 1;
+            report.conflicts = (report.conflicts ?? 0) + merged.conflicts;
+            log(
+              `merged local edits: ${title} kept=${merged.keptLocal} conflicts=${merged.conflicts}${
+                merged.fallback ? " (no base, conservative)" : ""
+              }`
+            );
+          }
         }
         if (backupMode === "changed") {
           try {
@@ -874,9 +896,9 @@ export async function syncWeread(
           }
         }
         try {
-          await app.vault.modify(existing as never, markdown);
+          await app.vault.modify(existing as never, nextText);
         } catch {
-          await app.vault.create(filePath, markdown);
+          await app.vault.create(filePath, nextText);
         }
       } else {
         await app.vault.create(filePath, markdown);
