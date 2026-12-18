@@ -2613,14 +2613,77 @@ export default class AppleBooksShelfPlugin extends Plugin {
     new Notice(`已清理 ${removed} 个旧微信读书模板笔记`);
   }
 
+  private async fetchWereadKeyFromCookies(
+    cookies: Array<{ name?: string; value?: string }>
+  ): Promise<string> {
+    const cookieHeader = cookies
+      .filter((cookie) => cookie.name && typeof cookie.value === "string")
+      .map((cookie) => `${cookie.name}=${cookie.value}`)
+      .join("; ");
+    if (!cookieHeader) return "";
+    try {
+      const response = await requestUrl({
+        url: "https://weread.qq.com/api/skills/apikeyGet",
+        method: "GET",
+        headers: { Cookie: cookieHeader },
+        throw: false,
+      });
+      if (response.status >= 400) return "";
+      const json = response.json as { apikey?: string } | undefined;
+      return typeof json?.apikey === "string" ? json.apikey.trim() : "";
+    } catch {
+      return "";
+    }
+  }
+
+  private async checkWereadKey(key: string): Promise<boolean | null> {
+    try {
+      const response = await requestUrl({
+        url: WEREAD_GATEWAY,
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ api_name: "/_list", skill_version: "1.0.3" }),
+        throw: false,
+      });
+      if (response.status === 401 || response.status === 403) return false;
+      if (response.status >= 400) return null;
+      const json = response.json as { errcode?: number } | undefined;
+      if (!json) return null;
+      return !json.errcode;
+    } catch {
+      return null;
+    }
+  }
+
   async importWereadKey(): Promise<boolean> {
     try {
       const raw = await this.app.vault.adapter.read(
-        ".obsidian/plugins/obsidian-weread-plugin/data.json"
+        `${this.app.vault.configDir}/plugins/obsidian-weread-plugin/data.json`
       );
-      const parsed = JSON.parse(raw) as { wereadApiKey?: string };
-      const key = (parsed.wereadApiKey ?? "").trim();
-      if (!key) throw new Error("现有 Weread 插件里没有 API Key");
+      const parsed = JSON.parse(raw) as {
+        wereadApiKey?: string;
+        cookies?: Array<{ name?: string; value?: string }>;
+      };
+      const cookies = Array.isArray(parsed.cookies) ? parsed.cookies : [];
+      let key = (parsed.wereadApiKey ?? "").trim();
+
+      if (key && (await this.checkWereadKey(key)) === false) {
+        key = "";
+      }
+      if (!key) {
+        key = await this.fetchWereadKeyFromCookies(cookies);
+        if (!key) {
+          throw new Error(
+            cookies.length > 0
+              ? "用 Weread 插件的登录状态获取 API Key 失败，请在 Weread 里重新扫码登录"
+              : "现有 Weread 插件里没有可用的 API Key 或登录 Cookie"
+          );
+        }
+      }
+
       this.settings.wereadApiKey = key;
       await this.saveSettings();
       new Notice(
