@@ -1983,7 +1983,14 @@ export default class AppleBooksShelfPlugin extends Plugin {
         const report = await syncAppleBooksNative(
           this.app,
           this.settings.booksOutputDir || DEFAULT_SETTINGS.booksOutputDir,
-          this.settings.coverDir || undefined
+          this.settings.coverDir || undefined,
+          undefined,
+          {
+            backupMode: "changed",
+            backupDir: ".omnibooks-backup/apple",
+            backupKeep: 5,
+            cachePath: this.bridgePath("apple-cache.json"),
+          }
         );
 
         await this.app.vault.adapter

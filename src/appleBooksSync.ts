@@ -1,4 +1,6 @@
 import { App, normalizePath } from "obsidian";
+import { chooseBookNotePath } from "./bookPaths";
+import { mergeBookNote } from "./noteMerge";
 
 /* ------------------------------------------------------------------ */
 /* Node helpers (desktop only)                                         */
@@ -88,11 +90,39 @@ interface AnnotationRow {
   modified: number | null;
 }
 
+export type AppleBackupMode = "off" | "sync" | "daily" | "changed";
+
+export interface AppleSyncOptions {
+  /** 备份模式，默认 changed（仅覆盖前备份） */
+  backupMode?: AppleBackupMode;
+  /** 备份目录，默认 .omnibooks-backup/apple */
+  backupDir?: string;
+  /** 保留最近几份备份，默认 5 */
+  backupKeep?: number;
+  /** 上次生成内容缓存（用于三方合并），默认 .apple-books-sync/apple-cache.json */
+  cachePath?: string;
+}
+
+interface AppleCacheEntry {
+  bookId: string;
+  file: string;
+  markdown: string;
+}
+
+interface AppleCache {
+  savedAt: number;
+  entries: AppleCacheEntry[];
+}
+
 export interface SyncReport {
   samplePath?: string | null;
   books: number;
   written: number;
   unchanged: number;
+  merged?: number;
+  conflicts?: number;
+  fallbackMerged?: number;
+  backupDir?: string;
   failed: Array<{ title: string; error: string }>;
   dbPaths: { library: string; annotation: string };
   outputDir: string;
@@ -595,6 +625,8 @@ function renderBook(
   const lines: string[] = [];
   lines.push("---");
   lines.push(`title: ${yaml(book.title)}`);
+  lines.push(`bookId: ${yaml(book.assetId)}`);
+  lines.push(`source: "apple"`);
   if (book.author) lines.push(`author: ${yaml(book.author)}`);
   if (epub.publisher) lines.push(`publisher: ${yaml(epub.publisher)}`);
   lines.push(`format: "EPUB"`);
@@ -664,11 +696,85 @@ async function ensureFolder(app: App, folder: string): Promise<void> {
   }
 }
 
+function appleBackupStamp(): string {
+  const date = new Date();
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
+    date.getDate()
+  )}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+async function ensureAdapterPath(app: App, folder: string): Promise<void> {
+  const normalized = normalizePath(folder);
+  if (!normalized) return;
+  let current = "";
+  for (const part of normalized.split("/")) {
+    current = current ? `${current}/${part}` : part;
+    try {
+      if (!(await app.vault.adapter.exists(current))) {
+        await app.vault.adapter.mkdir(current);
+      }
+    } catch {
+      /* 目录已存在或不可创建 */
+    }
+  }
+}
+
+async function readAppleCache(app: App, cachePath: string): Promise<AppleCache | null> {
+  if (!cachePath) return null;
+  try {
+    const raw = await app.vault.adapter.read(normalizePath(cachePath));
+    const parsed = JSON.parse(raw) as AppleCache;
+    if (!Array.isArray(parsed.entries)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function writeAppleCache(
+  app: App,
+  cachePath: string,
+  entries: AppleCacheEntry[]
+): Promise<void> {
+  if (!cachePath) return;
+  try {
+    const normalized = normalizePath(cachePath);
+    await ensureAdapterPath(app, normalized.split("/").slice(0, -1).join("/"));
+    const cache: AppleCache = { savedAt: Date.now(), entries };
+    await app.vault.adapter.write(normalized, JSON.stringify(cache));
+  } catch {
+    /* 缓存失败不影响同步 */
+  }
+}
+
+async function pruneAppleBackups(
+  app: App,
+  root: string,
+  keep: number
+): Promise<void> {
+  try {
+    const listing = await app.vault.adapter.list(root);
+    const folders = [...listing.folders].sort();
+    const remove = Math.max(0, folders.length - keep);
+    for (const folder of folders.slice(0, remove)) {
+      try {
+        await app.vault.adapter.rmdir(folder, true);
+      } catch {
+        /* 忽略单个失败 */
+      }
+    }
+  } catch {
+    /* 没有旧备份 */
+  }
+}
+
 export async function syncAppleBooksNative(
   app: App,
   outputDir: string,
   coverDir?: string,
-  onProgress?: (message: string) => void
+  onProgress?: (message: string) => void,
+  options: AppleSyncOptions = {}
 ): Promise<SyncReport> {
   const path = pathModule();
   const databases = discoverAppleBooksDatabases();
@@ -740,6 +846,108 @@ export async function syncAppleBooksNative(
   await ensureFolder(app, folder);
   await ensureFolder(app, coverFolder);
 
+  const cachePath = normalizePath(
+    options.cachePath || ".apple-books-sync/apple-cache.json"
+  );
+  const cache = await readAppleCache(app, cachePath);
+  const cacheById = new Map(
+    (cache?.entries ?? []).map((entry) => [entry.bookId, entry])
+  );
+
+  const backupMode = options.backupMode ?? "changed";
+  const backupRoot = normalizePath(
+    options.backupDir || ".omnibooks-backup/apple"
+  );
+  const backupKeep = Math.max(
+    1,
+    Math.min(20, Math.round(options.backupKeep ?? 5))
+  );
+  let backupSession = "";
+  let backedUp = 0;
+
+  const startBackup = async (): Promise<void> => {
+    if (backupSession) return;
+    backupSession = `${backupRoot}/${appleBackupStamp()}`;
+    await ensureAdapterPath(app, backupSession);
+    report.backupDir = backupRoot;
+  };
+
+  const backupFile = async (relative: string, content: string): Promise<void> => {
+    await startBackup();
+    const target = `${backupSession}/${relative}`;
+    await ensureAdapterPath(app, target.split("/").slice(0, -1).join("/"));
+    await app.vault.adapter.write(target, content);
+    backedUp += 1;
+  };
+
+  const snapshot = async (): Promise<void> => {
+    const files = app.vault
+      .getMarkdownFiles()
+      .filter((file) => file.path.startsWith(`${folder}/`));
+    for (const file of files) {
+      try {
+        await backupFile(
+          file.path.slice(folder.length + 1),
+          await app.vault.read(file)
+        );
+      } catch {
+        /* 忽略单个失败 */
+      }
+    }
+  };
+
+  if (backupMode === "sync") {
+    await snapshot();
+  } else if (backupMode === "daily") {
+    const today = appleBackupStamp().slice(0, 10);
+    let hasToday = false;
+    try {
+      const listing = await app.vault.adapter.list(backupRoot);
+      hasToday = listing.folders.some((p) =>
+        (p.split("/").pop() ?? "").startsWith(today)
+      );
+    } catch {
+      hasToday = false;
+    }
+    if (!hasToday) await snapshot();
+  }
+
+  // 按 bookId（或旧笔记里的 ibooks 链接）匹配已有笔记，避免书名变化产生重复或覆盖同名书
+  const existingByBookId = new Map<
+    string,
+    Array<{ path: string; generated: boolean }>
+  >();
+  for (const file of app.vault.getMarkdownFiles()) {
+    if (!file.path.startsWith(`${folder}/`)) continue;
+    const text = await app.vault.read(file);
+    const frontmatter = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? "";
+    const source = /^source:\s*"?([^"\n]+)"?/m.exec(frontmatter)?.[1]?.trim();
+    let bookId = /^bookId:\s*"?([^"\n]+)"?/m.exec(frontmatter)?.[1]?.trim() ?? "";
+    const linkId = /ibooks:\/\/assetid\/([A-Za-z0-9-]+)/.exec(text)?.[1] ?? "";
+    if (!bookId) bookId = linkId;
+    if (!bookId) continue;
+    // 目录内其他书源（微信读书）的笔记不参与苹果笔记匹配
+    if (source && source !== "apple" && source !== "apple-books") continue;
+    const generated =
+      source === "apple" ||
+      source === "apple-books" ||
+      Boolean(linkId) ||
+      /^cssclasses:\s*\n?\s*-?\s*"?omnibooks"?/m.test(frontmatter);
+    const list = existingByBookId.get(bookId) ?? [];
+    list.push({ path: file.path, generated });
+    existingByBookId.set(bookId, list);
+  }
+  const generatedPathByBookId = new Map<string, string>();
+  const ownerByPath = new Map<string, string>();
+  for (const [bookId, list] of existingByBookId) {
+    const generated = list.find((item) => item.generated);
+    if (generated) generatedPathByBookId.set(bookId, generated.path);
+    for (const item of list) ownerByPath.set(item.path, bookId);
+  }
+  const nextCacheEntries = new Map<string, AppleCacheEntry>(
+    (cache?.entries ?? []).map((entry) => [entry.bookId, entry])
+  );
+
   report.books = byBook.size;
   report.samplePath = allBooks[0]?.path ?? null;
   let index = 0;
@@ -784,18 +992,64 @@ export async function syncAppleBooksNative(
         coverLink
       );
 
-      const filePath = `${folder}/${sanitizeFileName(title)}.md`;
+      const filePath = chooseBookNotePath({
+        folder,
+        baseName: sanitizeFileName(title) || assetId,
+        bookId: assetId,
+        existingPath: generatedPathByBookId.get(assetId),
+        ownerByPath,
+        exists: (p) => Boolean(app.vault.getAbstractFileByPath(p)),
+      });
+      ownerByPath.set(filePath, assetId);
+      nextCacheEntries.set(assetId, {
+        bookId: assetId,
+        file: filePath.slice(folder.length + 1),
+        markdown,
+      });
       const existing = app.vault.getAbstractFileByPath(filePath);
 
       if (existing && "stat" in existing) {
-        const old = await app.vault.read(existing as never);
-        if (old === markdown) {
-          report.unchanged += 1;
-          continue;
+        let old = "";
+        let readOk = true;
+        try {
+          old = await app.vault.read(existing as never);
+        } catch {
+          readOk = false;
         }
-        await app.vault.modify(existing as never, markdown);
-      } else {
+        let nextText = markdown;
+        if (readOk) {
+          // 本地改过的内容不整篇覆盖：按上次生成的版本做三方合并
+          const baseMarkdown = cacheById.get(assetId)?.markdown ?? null;
+          const merged = mergeBookNote({ base: baseMarkdown, local: old, remote: markdown });
+          if (!merged.changed) {
+            report.unchanged += 1;
+            continue;
+          }
+          nextText = merged.text;
+          if (merged.keptLocal > 0 || merged.conflicts > 0) {
+            report.merged = (report.merged ?? 0) + 1;
+            report.conflicts = (report.conflicts ?? 0) + merged.conflicts;
+            if (merged.fallback) {
+              report.fallbackMerged = (report.fallbackMerged ?? 0) + 1;
+            }
+          }
+        }
+        if (backupMode === "changed") {
+          try {
+            await backupFile(filePath.slice(folder.length + 1), old);
+          } catch {
+            /* 备份失败不阻塞同步 */
+          }
+        }
+        try {
+          await app.vault.modify(existing as never, nextText);
+        } catch {
+          await app.vault.create(filePath, nextText);
+        }
+      } else if (!existing) {
         await app.vault.create(filePath, markdown);
+      } else {
+        throw new Error(`目标路径已被文件夹占用：${filePath}`);
       }
 
       report.written += 1;
@@ -806,6 +1060,9 @@ export async function syncAppleBooksNative(
       });
     }
   }
+
+  await writeAppleCache(app, cachePath, [...nextCacheEntries.values()]);
+  if (backedUp > 0) await pruneAppleBackups(app, backupRoot, backupKeep);
 
   return report;
 }
