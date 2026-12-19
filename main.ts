@@ -23,6 +23,14 @@ import { syncWeread, WEREAD_GATEWAY, WEREAD_SKILL_VERSION } from "./src/wereadSy
 import { fetchWereadReadStats, renderWereadReadStatsNote } from "./src/wereadStats";
 import { fetchCookieCloudCookies } from "./src/wereadCookieCloud";
 import { buildWereadCookieHeader, type WereadCookie } from "./src/wereadV1";
+import { NoteMigrationModal } from "./src/noteMigrationModal";
+import {
+  buildNoteMigrationReport,
+  executeNoteMigration,
+  rollbackNoteMigration,
+  type NoteMigrationConfig,
+} from "./src/noteMigrationService";
+import type { ConflictChoice } from "./src/noteMigration";
 import { ReadingStatsModal } from "./src/stats";
 import { TimelineModal, computeTimeline } from "./src/timeline";
 import { QuoteResolver } from "./src/quoteResolver";
@@ -753,6 +761,14 @@ export default class AppleBooksShelfPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "migrate-existing-notes",
+      name: "迁移现有笔记…",
+      callback: () => {
+        this.openNoteMigration();
+      },
+    });
+
+    this.addCommand({
       id: "open-settings",
       name: "打开 OmniBooks 设置",
       callback: () => {
@@ -1006,6 +1022,7 @@ export default class AppleBooksShelfPlugin extends Plugin {
 
   isBookNote(file: TFile): boolean {
     if (file.extension !== "md") return false;
+    if (this.isBackupVaultPath(file.path)) return false;
     const dirs = [
       this.settings.booksOutputDir || DEFAULT_SETTINGS.booksOutputDir,
       ...this.wereadOutputDirs(),
@@ -3700,6 +3717,88 @@ export default class AppleBooksShelfPlugin extends Plugin {
     return [...new Set(dirs)];
   }
 
+  /** 是否为插件备份目录（.omnibooks-backup / 自定义微信读书备份目录），不能当书扫描 */
+  isBackupVaultPath(path: string): boolean {
+    const p = path.replace(/\\/g, "/");
+    const roots = [".omnibooks-backup", this.settings.wereadBackupDir]
+      .map((value) => normalizePath(value || ""))
+      .filter(Boolean);
+    return roots.some(
+      (root) => p === root || p.startsWith(`${root}/`) || p.includes(`/${root}/`)
+    );
+  }
+
+  private noteMigrationConfig(fullVault: boolean): NoteMigrationConfig {
+    this.ensureWereadAccounts();
+    const accountNameByDir: Record<string, string> = {};
+    const wereadCaches: NoteMigrationConfig["wereadCaches"] = [];
+    for (const account of this.settings.wereadAccounts) {
+      const folder = normalizePath(
+        account.outputDir || DEFAULT_SETTINGS.wereadOutputDir
+      );
+      accountNameByDir[folder] = account.name;
+      wereadCaches.push({
+        folder,
+        cachePath: this.wereadCachePathFor(account),
+      });
+    }
+    const currentWereadDir = normalizePath(
+      this.settings.wereadOutputDir || DEFAULT_SETTINGS.wereadOutputDir
+    );
+    if (
+      currentWereadDir &&
+      !wereadCaches.some((item) => normalizePath(item.folder) === currentWereadDir)
+    ) {
+      wereadCaches.push({
+        folder: currentWereadDir,
+        cachePath: this.bridgePath("weread-cache.json"),
+      });
+    }
+    const bookDirs = [
+      normalizePath(
+        this.settings.booksOutputDir || DEFAULT_SETTINGS.booksOutputDir
+      ),
+      ...this.wereadOutputDirs(),
+    ];
+    return {
+      bookDirs: [...new Set(bookDirs.filter(Boolean))],
+      fullVault,
+      accountNameByDir,
+      wereadCaches,
+    };
+  }
+
+  /** 仅供命令/测试调用的迁移入口 */
+  async previewNoteMigration(fullVault = false) {
+    return buildNoteMigrationReport(this.app, this.noteMigrationConfig(fullVault));
+  }
+
+  async executeNoteMigration(
+    fullVault = false,
+    choicesByPath: Record<string, Record<string, ConflictChoice>> = {}
+  ) {
+    return executeNoteMigration(
+      this.app,
+      this.noteMigrationConfig(fullVault),
+      choicesByPath
+    );
+  }
+
+  async rollbackNoteMigration() {
+    return rollbackNoteMigration(this.app);
+  }
+
+  openNoteMigration(): void {
+    const modal = new NoteMigrationModal({
+      app: this.app,
+      getConfig: (fullVault) => this.noteMigrationConfig(fullVault),
+      onApplied: () => {
+        this.refreshViews();
+      },
+    });
+    modal.open();
+  }
+
   activeWereadAccount(): WereadAccount {
     if (!Array.isArray(this.settings.wereadAccounts) || this.settings.wereadAccounts.length === 0) {
       this.ensureWereadAccounts();
@@ -4435,6 +4534,7 @@ export class AppleBooksShelfView extends ItemView {
 
     for (const file of this.app.vault.getMarkdownFiles()) {
       if (!inFolder(file)) continue;
+      if (this.plugin.isBackupVaultPath(file.path)) continue;
       scanned += 1;
 
       const frontmatter = await this.readFrontmatter(file);
@@ -8851,6 +8951,16 @@ class AppleBooksShelfSettingTab extends PluginSettingTab {
       cls: "setting-item-description",
       text: "提示：公众号内容和 V1 接口兜底依赖微信读书网页 Cookie（先在 Weread 插件或本插件扫码登录）。API Key 失效会自动用这些 Cookie 换新 Key；V2 接口失败时会自动回退到 V1 网页接口。",
     });
+
+    new Setting(containerEl).setName("笔记迁移").setHeading();
+    new Setting(containerEl)
+      .setName("迁移现有笔记")
+      .setDesc("把库里旧的书籍笔记补齐为 OmniBooks 当前格式：默认只预览、不写入；确认后先备份到 .omnibooks-backup/migrate/，冲突逐项选择，可一键回滚。")
+      .addButton((button) =>
+        button.setButtonText("迁移现有笔记…").onClick(() => {
+          this.plugin.openNoteMigration();
+        })
+      );
 
     new Setting(containerEl).setName("苹果图书同步").setHeading();
     containerEl.createEl("p", {
